@@ -1,0 +1,375 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  Activity,
+  Download,
+  LayoutGrid,
+  MemoryStick,
+  Search,
+  Shield,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { CleanerView } from "./components/CleanerView";
+import { DashboardView } from "./components/DashboardView";
+import { DiskHealthView } from "./components/DiskHealthView";
+import { DownloaderView } from "./components/DownloaderView";
+import { MemoryView } from "./components/MemoryView";
+import { SearchView } from "./components/SearchView";
+import { TitleBar } from "./components/TitleBar";
+import {
+  ActiveTab,
+  CleanupRule,
+  DownloadTask,
+  IndexStatus,
+  LiveMetrics,
+  PhysicalDiskHealth,
+  RuleScanResult,
+  SystemOverview,
+  WindowsThemeInfo,
+} from "./types";
+
+interface Toast {
+  id: number;
+  message: string;
+  tone: "info" | "success" | "error";
+}
+
+export default function App() {
+  const [tab, setTab] = useState<ActiveTab>("dashboard");
+  const [isDark, setIsDark] = useState<boolean>(true);
+  const [system, setSystem] = useState<SystemOverview | null>(null);
+  const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
+  const [disks, setDisks] = useState<PhysicalDiskHealth[]>([]);
+  const [refreshingDisks, setRefreshingDisks] = useState(false);
+  const [rules, setRules] = useState<CleanupRule[]>([]);
+  const [scanMap, setScanMap] = useState<Record<string, RuleScanResult>>({});
+  const [scanning, setScanning] = useState(false);
+  const [downloads, setDownloads] = useState<DownloadTask[]>([]);
+  const [indexStatus, setIndexStatus] = useState<IndexStatus | null>(null);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+
+  const applyThemeDom = useCallback((dark: boolean, accent?: string, accentLight?: string) => {
+    const root = document.documentElement;
+    if (dark) root.classList.add("dark");
+    else root.classList.remove("dark");
+    if (accent) root.style.setProperty("--win-accent", accent);
+    if (accentLight) root.style.setProperty("--win-accent-light", accentLight);
+  }, []);
+
+  const notify = useCallback((message: string, tone: "info" | "success" | "error" = "info") => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3200);
+  }, []);
+
+  const refreshSystemOverview = useCallback(async () => {
+    try {
+      const sys = await invoke<SystemOverview>("get_system_overview");
+      setSystem(sys);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshDiskHealth = useCallback(async () => {
+    setRefreshingDisks(true);
+    try {
+      const list = await invoke<PhysicalDiskHealth[]>("get_disk_health");
+      setDisks(list);
+    } catch (e) {
+      notify(String(e), "error");
+    } finally {
+      setRefreshingDisks(false);
+    }
+  }, [notify]);
+
+  const loadBootstrap = useCallback(async () => {
+    try {
+      const [sys, theme, ruleList, dlList, idx, diskList] = await Promise.all([
+        invoke<SystemOverview>("get_system_overview"),
+        invoke<WindowsThemeInfo>("get_windows_theme"),
+        invoke<CleanupRule[]>("get_cleanup_rules"),
+        invoke<DownloadTask[]>("list_downloads"),
+        invoke<IndexStatus>("get_index_status"),
+        invoke<PhysicalDiskHealth[]>("get_disk_health"),
+      ]);
+      setSystem(sys);
+      setIsDark(theme.is_dark);
+      applyThemeDom(theme.is_dark, theme.accent_hex, theme.accent_light_hex);
+      setRules(ruleList);
+      setDownloads(dlList);
+      setIndexStatus(idx);
+      setDisks(diskList);
+    } catch (e) {
+      applyThemeDom(true);
+      notify(String(e), "error");
+    }
+  }, [applyThemeDom, notify]);
+
+  useEffect(() => {
+    loadBootstrap();
+    const unlistenDl = listen<DownloadTask[]>("download-tasks-updated", (e) => {
+      setDownloads(e.payload);
+    });
+    const unlistenIdx = listen<IndexStatus>("index-status-updated", (e) => {
+      setIndexStatus(e.payload);
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setTab("search");
+      }
+    };
+    // Suppress browser default right-click menu globally (except inside text inputs)
+    const onGlobalContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea") return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("contextmenu", onGlobalContextMenu);
+
+    const pollMetrics = async () => {
+      try {
+        const m = await invoke<LiveMetrics>("get_live_metrics");
+        setMetrics(m);
+      } catch {
+        // ignore
+      }
+    };
+    pollMetrics();
+    const timer = setInterval(pollMetrics, 2000);
+
+    return () => {
+      clearInterval(timer);
+      unlistenDl.then((f) => f());
+      unlistenIdx.then((f) => f());
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("contextmenu", onGlobalContextMenu);
+    };
+  }, [loadBootstrap]);
+
+  const handleToggleTheme = async () => {
+    const next = !isDark;
+    setIsDark(next);
+    applyThemeDom(next);
+    try {
+      await invoke("set_window_theme", { dark: next });
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleScanAll = useCallback(async () => {
+    setScanning(true);
+    try {
+      const results = await invoke<RuleScanResult[]>("scan_cleanup_rules");
+      const map: Record<string, RuleScanResult> = {};
+      for (const r of results) map[r.rule_id] = r;
+      setScanMap(map);
+      notify("扫描完成", "success");
+    } catch (e) {
+      notify(String(e), "error");
+    } finally {
+      setScanning(false);
+    }
+  }, [notify]);
+
+  const handleCleanedRules = useCallback(
+    (cleanedIds: string[]) => {
+      setScanMap((prev) => {
+        const next = { ...prev };
+        for (const id of cleanedIds) {
+          next[id] = {
+            rule_id: id,
+            reclaimable_bytes: 0,
+            file_count: 0,
+            samples: [],
+            status: "cleaned",
+            note: "已清理",
+          };
+        }
+        return next;
+      });
+      refreshSystemOverview();
+    },
+    [refreshSystemOverview]
+  );
+
+  const handleRelaunchAdmin = async () => {
+    try {
+      await invoke("relaunch_as_admin");
+    } catch (e) {
+      notify(String(e), "error");
+    }
+  };
+
+  const reclaimableBytes = useMemo(
+    () => Object.values(scanMap).reduce((a, b) => a + b.reclaimable_bytes, 0),
+    [scanMap]
+  );
+
+  const activeDownloadCount = downloads.filter((d) => d.status === "downloading").length;
+
+  const navItems: {
+    id: ActiveTab;
+    label: string;
+    icon: typeof LayoutGrid;
+    badge?: string;
+  }[] = [
+    { id: "dashboard", label: "概览", icon: LayoutGrid },
+    { id: "cleaner", label: "空间清理", icon: Trash2 },
+    { id: "disk_health", label: "磁盘健康", icon: Activity },
+    { id: "memory", label: "内存优化", icon: MemoryStick },
+    {
+      id: "downloader",
+      label: "下载",
+      icon: Download,
+      badge: activeDownloadCount > 0 ? String(activeDownloadCount) : undefined,
+    },
+    { id: "search", label: "文件搜索", icon: Search },
+  ];
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden">
+      <TitleBar isDark={isDark} onToggleTheme={handleToggleTheme} />
+
+      <div className="flex-1 flex overflow-hidden">
+        {/* Win11 NavigationView over Mica Backdrop */}
+        <nav className="w-48 shrink-0 px-2 pb-2.5 pt-1 flex flex-col justify-between select-none">
+          <div className="space-y-0.5">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  data-active={active}
+                  onClick={() => setTab(item.id)}
+                  className="win-nav-item w-full h-9 px-3 flex items-center justify-between text-[13px] cursor-pointer"
+                >
+                  <span className="flex items-center gap-3">
+                    <Icon className="w-4 h-4 stroke-[1.7]" />
+                    <span>{item.label}</span>
+                  </span>
+                  {item.badge && (
+                    <span
+                      className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums"
+                      style={{
+                        background: "var(--accent)",
+                        color: "var(--accent-on)",
+                      }}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div>
+            {system?.is_elevated ? (
+              <div
+                className="h-9 px-3 flex items-center gap-3 text-[12px]"
+                style={{ color: "var(--success)" }}
+              >
+                <ShieldCheck className="w-4 h-4 stroke-[1.7]" />
+                <span>管理员</span>
+              </div>
+            ) : (
+              <button
+                onClick={handleRelaunchAdmin}
+                className="win-nav-item w-full h-9 px-3 flex items-center gap-3 text-[13px] cursor-pointer"
+              >
+                <Shield className="w-4 h-4 stroke-[1.7]" />
+                <span>管理员模式</span>
+              </button>
+            )}
+          </div>
+        </nav>
+
+        {/* Win11 Nested Rounded Layer Workspace */}
+        <main className="win-layer flex-1 overflow-y-auto">
+          {tab === "dashboard" && (
+            <DashboardView
+              metrics={metrics}
+              disks={disks}
+              downloads={downloads}
+              indexStatus={indexStatus}
+              reclaimableBytes={reclaimableBytes}
+              onNavigate={setTab}
+            />
+          )}
+          {tab === "cleaner" && (
+            <CleanerView
+              rules={rules}
+              scanMap={scanMap}
+              scanning={scanning}
+              onScanAll={handleScanAll}
+              onCleanedRules={handleCleanedRules}
+              onNotify={notify}
+            />
+          )}
+          {tab === "disk_health" && (
+            <DiskHealthView
+              disks={disks}
+              onRefresh={refreshDiskHealth}
+              refreshing={refreshingDisks}
+              onRelaunchAdmin={handleRelaunchAdmin}
+              onNotify={notify}
+            />
+          )}
+          {tab === "memory" && (
+            <MemoryView
+              onRelaunchAdmin={handleRelaunchAdmin}
+              onNotify={notify}
+            />
+          )}
+          {tab === "downloader" && (
+            <DownloaderView
+              tasks={downloads}
+              defaultDir={system?.default_download_dir ?? ""}
+              onTasksChange={setDownloads}
+              onNotify={notify}
+            />
+          )}
+          {tab === "search" && (
+            <SearchView
+              indexStatus={indexStatus}
+              drives={system?.drives ?? []}
+              onNotify={notify}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Fluent Toast */}
+      <div className="fixed bottom-4 right-4 z-50 space-y-1.5 max-w-sm pointer-events-none">
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className="px-3.5 py-2 rounded-md text-xs shadow-lg pointer-events-auto border"
+            style={{
+              background: "var(--modal-bg)",
+              borderColor: "var(--card-border)",
+              color:
+                t.tone === "error"
+                  ? "var(--danger)"
+                  : t.tone === "success"
+                  ? "var(--success)"
+                  : "var(--text-primary)",
+            }}
+          >
+            {t.message}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
