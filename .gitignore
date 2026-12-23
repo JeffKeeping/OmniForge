@@ -1,11 +1,6 @@
-# Dependencies
-node_modules/
-.pnpm-store/
-
-# Build outputs
-dist/
+# Rust build artifacts
+/target/
 src-tauri/target/
-src-tauri/gen/
 
 # OS & editor files
 .DS_Store
