@@ -350,11 +350,11 @@ export default function App() {
       </div>
 
       {/* Fluent Toast */}
-      <div className="fixed bottom-4 right-4 z-50 space-y-1.5 max-w-sm pointer-events-none">
+      <div className="fixed bottom-4 right-4 z-50 flex flex-col items-end gap-1.5 w-[min(380px,calc(100vw-2rem))] pointer-events-none">
         {toasts.map((t) => (
           <div
             key={t.id}
-            className="px-3.5 py-2 rounded-md text-xs shadow-lg pointer-events-auto border"
+            className="max-w-full px-3.5 py-2 rounded-md text-xs leading-relaxed shadow-lg pointer-events-auto border break-all [overflow-wrap:anywhere] whitespace-pre-wrap"
             style={{
               background: "var(--modal-bg)",
               borderColor: "var(--card-border)",
