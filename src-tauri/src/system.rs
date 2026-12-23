@@ -222,7 +222,7 @@ pub fn install_skip_uac_task() -> Result<(), String> {
     </Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
@@ -374,6 +374,153 @@ pub fn route_permanent_admin_on_startup() -> bool {
 pub fn route_permanent_admin_on_startup() -> bool {
     false
 }
+
+/// Process-wide Windows single-instance mutex + instant loopback wake bridge.
+/// Guarantees at most ONE OmniForge process and ONE system tray icon exist at any time.
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    mutex_handle: isize,
+}
+
+impl SingleInstanceGuard {
+    pub fn release(&mut self) {
+        let _ = std::fs::remove_file(instance_port_path());
+        #[cfg(windows)]
+        if self.mutex_handle != 0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(self.mutex_handle as *mut std::ffi::c_void),
+                );
+            }
+            self.mutex_handle = 0;
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn instance_port_path() -> PathBuf {
+    app_data_dir().join("instance.port")
+}
+
+pub fn notify_existing_instance_to_show() -> bool {
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let Ok(raw) = std::fs::read_to_string(instance_port_path()) else {
+        return false;
+    };
+    let Ok(port) = raw.trim().parse::<u16>() else {
+        return false;
+    };
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+        let _ = stream.write_all(b"SHOW\n");
+        let _ = stream.flush();
+        return true;
+    }
+    false
+}
+
+pub fn start_wake_listener<F>(on_wake: F)
+where
+    F: Fn() + Send + 'static,
+{
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
+        if let Ok(addr) = listener.local_addr() {
+            let _ = std::fs::write(instance_port_path(), addr.port().to_string());
+        }
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 16];
+                let _ = s.read(&mut buf);
+                on_wake();
+            }
+        });
+    }
+}
+
+/// Attempts to acquire the single-instance mutex.
+/// Returns `Some(guard)` if this process is the primary instance, or `None` if an existing
+/// instance is already running (after signalling it to show its main window).
+#[cfg(windows)]
+pub fn acquire_single_instance(wait_for_handoff: bool) -> Option<SingleInstanceGuard> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    };
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = OsStr::new("Local\\OmniForge_SingleInstance_Mutex_v1")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    let attempts = if wait_for_handoff { 25 } else { 1 };
+    for i in 0..attempts {
+        unsafe {
+            match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+                Ok(handle) => {
+                    let err = GetLastError();
+                    if err == ERROR_ALREADY_EXISTS {
+                        let _ = CloseHandle(handle);
+                    } else {
+                        return Some(SingleInstanceGuard {
+                            mutex_handle: handle.0 as isize,
+                        });
+                    }
+                }
+                Err(e) => {
+                    // ERROR_ACCESS_DENIED means an elevated instance already owns the mutex
+                    let code = e.code().0 as u32 & 0xFFFF;
+                    if code != ERROR_ACCESS_DENIED.0 && code != ERROR_ALREADY_EXISTS.0 {
+                        // Unexpected error — don't block startup
+                        return Some(SingleInstanceGuard { mutex_handle: 0 });
+                    }
+                }
+            }
+        }
+        if i + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+    }
+
+    let _ = notify_existing_instance_to_show();
+    None
+}
+
+#[cfg(not(windows))]
+pub fn acquire_single_instance(_wait_for_handoff: bool) -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard {})
+}
+
+#[cfg(windows)]
+pub fn force_foreground_window(hwnd_raw: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_SHOW,
+    };
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn force_foreground_window(_hwnd_raw: isize) {}
 
 #[cfg(windows)]
 pub fn list_drives() -> Vec<DriveInfo> {

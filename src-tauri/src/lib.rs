@@ -13,10 +13,12 @@ use indexer::{FileIndexer, IndexStatus, SearchRequest, SearchResponse};
 use mem_reduct::{
     MemoryCleanOptions, MemoryCleanResult, MemoryHistoryStore, MemorySnapshot, ProcessMemoryItem,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use system::{LiveMetrics, SystemOverview, WindowsThemeInfo};
+use std::time::{SystemTime, UNIX_EPOCH};
+use system::{LiveMetrics, SingleInstanceGuard, SystemOverview, WindowsThemeInfo};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
@@ -33,6 +35,27 @@ pub struct AppState {
     pub indexer: Arc<FileIndexer>,
     pub active_tab: RwLock<String>,
     pub is_dark: RwLock<bool>,
+    pub last_tray_open_ms: AtomicU64,
+    pub instance_guard: Mutex<Option<SingleInstanceGuard>>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn clean_exit_app(app: &AppHandle) {
+    if let Some(tray) = app.remove_tray_by_id("omniforge-tray") {
+        drop(tray);
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Some(mut g) = state.instance_guard.lock().take() {
+            g.release();
+        }
+    }
+    app.exit(0);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,10 +117,25 @@ fn set_active_tab(state: State<'_, AppState>, tab: String) {
 
 #[tauri::command]
 fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
-    // Silently registers Skip-UAC scheduled task once elevated so subsequent launches stay elevated
-    system::launch_self_elevated_with_arg(Some("--install-skip-uac"))?;
-    app.exit(0);
-    Ok(())
+    // Release single-instance lock & tray icon cleanly before launching elevated handoff instance
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Some(mut g) = state.instance_guard.lock().take() {
+            g.release();
+        }
+    }
+    match system::launch_self_elevated_with_arg(Some("--install-skip-uac")) {
+        Ok(_) => {
+            clean_exit_app(&app);
+            Ok(())
+        }
+        Err(e) => {
+            // Re-acquire lock if user cancelled UAC prompt
+            if let Some(state) = app.try_state::<AppState>() {
+                *state.instance_guard.lock() = system::acquire_single_instance(false);
+            }
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]
@@ -185,7 +223,7 @@ fn tray_quick_clean_memory(app: AppHandle) {
 
 #[tauri::command]
 fn tray_quit_app(app: AppHandle) {
-    app.exit(0);
+    clean_exit_app(&app);
 }
 
 // === STORAGE CLEANER ===
@@ -528,6 +566,7 @@ fn open_fluent_tray_menu(app: &AppHandle) {
     let _ = tray_win.set_position(PhysicalPosition::new(x, y));
 
     if let Some(state) = app.try_state::<AppState>() {
+        state.last_tray_open_ms.store(now_epoch_ms(), Ordering::SeqCst);
         let is_dark = *state.is_dark.read();
         let theme = system::get_windows_theme();
         #[cfg(windows)]
@@ -547,17 +586,52 @@ fn open_fluent_tray_menu(app: &AppHandle) {
     }
 
     let _ = tray_win.show();
+    #[cfg(windows)]
+    if let Ok(hwnd) = tray_win.hwnd() {
+        system::force_foreground_window(hwnd.0 as isize);
+    }
     let _ = tray_win.set_focus();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Early permanent Skip-UAC admin routing
-    let skip_uac_bypass = std::env::args().any(|a| a == "--no-skip-uac");
+    let args: Vec<String> = std::env::args().collect();
+    let is_handoff = args
+        .iter()
+        .any(|a| a == "--install-skip-uac" || a == "--elevated-launch");
+
+    // 1. Single-Instance Guard FIRST: if an instance is already running (even hidden in tray or
+    //    elevated), wake its main window immediately and exit without spawning duplicate tray icons.
+    let single_guard = match system::acquire_single_instance(is_handoff) {
+        Some(g) => g,
+        None => return,
+    };
+
+    // 2. Early permanent Skip-UAC admin routing (only if skip_uac.flag matches THIS exact exe path)
+    let skip_uac_bypass = args.iter().any(|a| a == "--no-skip-uac");
+    if !skip_uac_bypass && system::is_skip_uac_enabled() && !system::is_elevated() && !is_handoff {
+        // Release single-instance lock BEFORE handing off to scheduled elevated task
+        drop(single_guard);
+        if system::route_permanent_admin_on_startup() {
+            return;
+        }
+        // Fallback if scheduled task failed -> re-acquire and continue normally
+        let Some(re_guard) = system::acquire_single_instance(false) else {
+            return;
+        };
+        run_with_guard(re_guard);
+        return;
+    }
+
+    // Handle --install-skip-uac / --uninstall-skip-uac flags when already elevated
     if !skip_uac_bypass && system::route_permanent_admin_on_startup() {
         return;
     }
 
+    run_with_guard(single_guard);
+}
+
+fn run_with_guard(single_guard: SingleInstanceGuard) {
     #[cfg(windows)]
     if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
         std::env::set_var(
@@ -581,6 +655,8 @@ pub fn run() {
         indexer,
         active_tab: RwLock::new("dashboard".to_string()),
         is_dark: RwLock::new(init_theme.is_dark),
+        last_tray_open_ms: AtomicU64::new(0),
+        instance_guard: Mutex::new(Some(single_guard)),
     };
 
     tauri::Builder::default()
@@ -660,13 +736,39 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
+            // Zero-CPU loopback wake listener so launching a second instance wakes this main window
+            let wake_handle = app.handle().clone();
+            system::start_wake_listener(move || {
+                if let Some(w) = wake_handle.get_webview_window("tray-menu") {
+                    let _ = w.hide();
+                }
+                if let Some(win) = wake_handle.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    #[cfg(windows)]
+                    if let Ok(hwnd) = win.hwnd() {
+                        system::force_foreground_window(hwnd.0 as isize);
+                    }
+                    let _ = win.set_focus();
+                }
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
             if window.label() == "tray-menu" {
                 match event {
                     WindowEvent::Focused(false) => {
-                        let _ = window.hide();
+                        let recently_opened = window
+                            .try_state::<AppState>()
+                            .map(|s| {
+                                let opened = s.last_tray_open_ms.load(Ordering::SeqCst);
+                                now_epoch_ms().saturating_sub(opened) < 240
+                            })
+                            .unwrap_or(false);
+                        if !recently_opened {
+                            let _ = window.hide();
+                        }
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
@@ -767,6 +869,17 @@ mod tests {
         assert!(!disks.is_empty());
         let mem = mem_reduct::get_memory_snapshot();
         assert!(mem.phys_total_bytes > 0);
+    }
+
+    #[test]
+    fn test_single_instance_mutex_blocks_duplicate_and_releases() {
+        let g1 = system::acquire_single_instance(false);
+        assert!(g1.is_some(), "first mutex acquisition should succeed");
+        let g2 = system::acquire_single_instance(false);
+        assert!(g2.is_none(), "second mutex acquisition while first is held must be blocked");
+        drop(g1);
+        let g3 = system::acquire_single_instance(false);
+        assert!(g3.is_some(), "mutex acquisition after drop must succeed");
     }
 
     #[test]
