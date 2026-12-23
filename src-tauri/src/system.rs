@@ -759,3 +759,16 @@ pub fn get_live_metrics() -> LiveMetrics {
         uptime_seconds: 0,
     }
 }
+
+/// 将已释放的堆内存工作集归还给 Windows，避免任务管理器虚高
+#[cfg(windows)]
+pub fn trim_current_process_working_set() {
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_current_process_working_set() {}

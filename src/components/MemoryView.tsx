@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Loader2, MemoryStick, Shield, Sparkles } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Check, Loader2, MemoryStick, RefreshCw, Shield, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   MemoryCleanOptions,
   MemoryCleanResult,
@@ -23,88 +23,86 @@ const DEFAULT_OPTS: MemoryCleanOptions = {
   combine_memory_lists: true,
 };
 
-function MemoryAreaChart({ values }: { values: number[] }) {
-  const data = values.length >= 2 ? values : [0, 0];
-  const w = 480;
-  const h = 72;
-  const pts = data.map((v, i) => {
-    const x = (i / Math.max(1, data.length - 1)) * w;
-    const y = h - (Math.min(100, Math.max(0, v)) / 100) * (h - 8) - 4;
-    return [x, y] as const;
-  });
-  const line = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const area = `0,${h} ${line} ${w},${h}`;
-
-  return (
-    <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className="w-full h-[72px]">
-      <polygon points={area} fill="var(--accent)" fillOpacity="0.14" />
-      <polyline
-        fill="none"
-        stroke="var(--accent)"
-        strokeWidth="1.8"
-        vectorEffect="non-scaling-stroke"
-        points={line}
-      />
-    </svg>
-  );
-}
-
 export function MemoryView({ onRelaunchAdmin, onNotify }: MemoryViewProps) {
   const [snap, setSnap] = useState<MemorySnapshot | null>(null);
-  const [history, setHistory] = useState<number[]>([]);
   const [topProcs, setTopProcs] = useState<ProcessMemoryItem[]>([]);
   const [opts, setOpts] = useState<MemoryCleanOptions>(DEFAULT_OPTS);
   const [cleaning, setCleaning] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [logs, setLogs] = useState<MemoryCleanResult[]>([]);
   const [totalFreed, setTotalFreed] = useState(0);
 
-  // Auto-clean policies: threshold & interval
+  // Auto-clean policies (off by default — zero background polling unless enabled)
   const [autoThresholdEnabled, setAutoThresholdEnabled] = useState(false);
   const [autoThresholdPct, setAutoThresholdPct] = useState(80);
   const [intervalEnabled, setIntervalEnabled] = useState(false);
   const [intervalMinutes, setIntervalMinutes] = useState(30);
   const lastAutoCleanRef = useRef<number>(0);
 
-  const loadTopProcesses = async () => {
+  const loadSnapshotAndProcs = useCallback(async () => {
+    setRefreshing(true);
     try {
-      const list = await invoke<ProcessMemoryItem[]>("list_top_memory_processes", {
-        limit: 8,
-      });
+      const [s, list] = await Promise.all([
+        invoke<MemorySnapshot>("get_memory_snapshot"),
+        invoke<ProcessMemoryItem[]>("list_top_memory_processes", { limit: 8 }),
+      ]);
+      setSnap(s);
       setTopProcs(list);
     } catch {
       // ignore
+    } finally {
+      setRefreshing(false);
     }
-  };
+  }, []);
 
-  const poll = async () => {
-    try {
-      const s = await invoke<MemorySnapshot>("get_memory_snapshot");
-      setSnap(s);
-      setHistory((h) => [...h.slice(-39), s.phys_percent]);
-
-      if (
-        autoThresholdEnabled &&
-        s.phys_percent >= autoThresholdPct &&
-        Date.now() - lastAutoCleanRef.current > 30_000
-      ) {
-        lastAutoCleanRef.current = Date.now();
-        runClean(true);
-      }
-    } catch {
-      // ignore
-    }
-  };
-
+  // One-shot load on view enter (no continuous polling)
   useEffect(() => {
-    poll();
-    loadTopProcesses();
-    const timer = setInterval(poll, 1200);
-    const procTimer = setInterval(loadTopProcesses, 4000);
-    return () => {
-      clearInterval(timer);
-      clearInterval(procTimer);
-    };
-  }, [autoThresholdEnabled, autoThresholdPct]);
+    loadSnapshotAndProcs();
+  }, [loadSnapshotAndProcs]);
+
+  const runClean = useCallback(
+    async (silent = false) => {
+      if (cleaning) return;
+      setCleaning(true);
+      try {
+        const res = await invoke<MemoryCleanResult>("clean_system_memory", {
+          options: opts,
+        });
+        setLogs((prev) => [res, ...prev.slice(0, 9)]);
+        setTotalFreed((t) => t + res.freed_bytes);
+        if (!silent) {
+          onNotify(`已释放 ${formatBytes(res.freed_bytes)}`, "success");
+        }
+        await loadSnapshotAndProcs();
+      } catch (e) {
+        if (!silent) onNotify(String(e), "error");
+      } finally {
+        setCleaning(false);
+      }
+    },
+    [cleaning, opts, onNotify, loadSnapshotAndProcs]
+  );
+
+  // Only check threshold when explicitly enabled by user
+  useEffect(() => {
+    if (!autoThresholdEnabled) return;
+    const timer = setInterval(async () => {
+      try {
+        const s = await invoke<MemorySnapshot>("get_memory_snapshot");
+        setSnap(s);
+        if (
+          s.phys_percent >= autoThresholdPct &&
+          Date.now() - lastAutoCleanRef.current > 30_000
+        ) {
+          lastAutoCleanRef.current = Date.now();
+          runClean(true);
+        }
+      } catch {
+        // ignore
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [autoThresholdEnabled, autoThresholdPct, runClean]);
 
   useEffect(() => {
     if (!intervalEnabled) return;
@@ -113,38 +111,14 @@ export function MemoryView({ onRelaunchAdmin, onNotify }: MemoryViewProps) {
       runClean(true);
     }, ms);
     return () => clearInterval(timer);
-  }, [intervalEnabled, intervalMinutes]);
-
-  const runClean = async (silent = false) => {
-    if (cleaning) return;
-    setCleaning(true);
-    try {
-      const res = await invoke<MemoryCleanResult>("clean_system_memory", {
-        options: opts,
-      });
-      setLogs((prev) => [res, ...prev.slice(0, 9)]);
-      setTotalFreed((t) => t + res.freed_bytes);
-      if (!silent) {
-        onNotify(`已释放 ${formatBytes(res.freed_bytes)}`, "success");
-      }
-      const latest = await invoke<MemorySnapshot>("get_memory_snapshot");
-      setSnap(latest);
-      setHistory((h) => [...h.slice(-39), latest.phys_percent]);
-      loadTopProcesses();
-    } catch (e) {
-      if (!silent) onNotify(String(e), "error");
-    } finally {
-      setCleaning(false);
-    }
-  };
+  }, [intervalEnabled, intervalMinutes, runClean]);
 
   const handleTrimProcess = async (proc: ProcessMemoryItem) => {
     try {
       const freed = await invoke<number>("trim_process_memory", { pid: proc.pid });
       setTotalFreed((t) => t + freed);
       onNotify(`${proc.name} 已释放 ${formatBytes(freed)}`, "success");
-      loadTopProcesses();
-      poll();
+      await loadSnapshotAndProcs();
     } catch (e) {
       onNotify(String(e), "error");
     }
@@ -179,23 +153,33 @@ export function MemoryView({ onRelaunchAdmin, onNotify }: MemoryViewProps) {
           )}
         </div>
 
-        <button
-          onClick={() => runClean(false)}
-          disabled={cleaning}
-          className="win-btn-accent px-4 h-8 text-xs flex items-center gap-1.5 cursor-pointer"
-        >
-          {cleaning ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <Sparkles className="w-3.5 h-3.5" />
-          )}
-          <span>{cleaning ? "清理中" : "清理内存"}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={loadSnapshotAndProcs}
+            disabled={refreshing}
+            className="win-btn px-3 h-8 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+            <span>刷新</span>
+          </button>
+          <button
+            onClick={() => runClean(false)}
+            disabled={cleaning}
+            className="win-btn-accent px-4 h-8 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            {cleaning ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5" />
+            )}
+            <span>{cleaning ? "清理中" : "清理内存"}</span>
+          </button>
+        </div>
       </div>
 
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto p-6 space-y-5 max-w-5xl">
-        {/* Live Memory Chart & Bars */}
+        {/* Static Memory Summary & Bars */}
         <div className="win-card p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -213,8 +197,6 @@ export function MemoryView({ onRelaunchAdmin, onNotify }: MemoryViewProps) {
               )}
             </div>
           </div>
-
-          <MemoryAreaChart values={history} />
 
           {snap && (
             <div

@@ -108,7 +108,27 @@ export function SearchView({ indexStatus, drives, onNotify }: SearchViewProps) {
 
   useEffect(() => {
     inputRef.current?.focus();
+    return () => {
+      // Unload in-memory index when leaving File Search to keep RAM footprint minimal
+      invoke("unload_file_index").catch(() => {});
+    };
   }, []);
+
+  // On a brand-new install with zero cached index, trigger one-time initial build when entering Search
+  const autoBuildTriggeredRef = useRef(false);
+  useEffect(() => {
+    if (
+      !autoBuildTriggeredRef.current &&
+      indexStatus &&
+      !indexStatus.indexing &&
+      indexStatus.engine_mode === "IDLE" &&
+      indexStatus.indexed_files === 0 &&
+      indexStatus.indexed_dirs === 0
+    ) {
+      autoBuildTriggeredRef.current = true;
+      invoke("rebuild_file_index", { roots: [] }).catch(() => {});
+    }
+  }, [indexStatus]);
 
   useEffect(() => {
     setLimit(250);
@@ -402,15 +422,6 @@ export function SearchView({ indexStatus, drives, onNotify }: SearchViewProps) {
             className="flex items-center gap-3 text-[11px] tabular-nums shrink-0"
             style={{ color: "var(--text-tertiary)" }}
           >
-            {indexStatus?.watcher_active && (
-              <span className="inline-flex items-center gap-1.5">
-                <span
-                  className="w-1.5 h-1.5 rounded-full"
-                  style={{ background: "var(--success)" }}
-                />
-                <span>实时同步</span>
-              </span>
-            )}
             {result && (
               <>
                 <span>
@@ -435,7 +446,7 @@ export function SearchView({ indexStatus, drives, onNotify }: SearchViewProps) {
             style={{ color: "var(--text-secondary)" }}
           >
             <Loader2 className="w-6 h-6 animate-spin" style={{ color: "var(--accent)" }} />
-            <span className="text-xs">首次建库中，完成后自动实时增量同步</span>
+            <span className="text-xs">正在建立本地索引…</span>
           </div>
         ) : (
           <>

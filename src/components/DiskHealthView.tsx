@@ -51,12 +51,6 @@ export function DiskHealthView({
     }
   }, [disks, selectedIdx]);
 
-  // Auto-refresh temperature & SMART every 15s while this view is open
-  useEffect(() => {
-    const timer = setInterval(onRefresh, 15_000);
-    return () => clearInterval(timer);
-  }, [onRefresh]);
-
   const activeDisk = disks.find((d) => d.disk_index === selectedIdx) ?? disks[0] ?? null;
 
   const handleCopyReport = async () => {

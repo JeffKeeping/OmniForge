@@ -4,6 +4,7 @@ mod downloader;
 mod indexer;
 mod mem_reduct;
 mod system;
+mod uninstaller;
 
 use cleaner::{CleanExecutionReport, CleanupRule, RuleScanResult};
 use disk_health::PhysicalDiskHealth;
@@ -13,7 +14,12 @@ use mem_reduct::{MemoryCleanOptions, MemoryCleanResult, MemorySnapshot, ProcessM
 use parking_lot::RwLock;
 use std::sync::Arc;
 use system::{LiveMetrics, SystemOverview, WindowsThemeInfo};
-use tauri::{AppHandle, Manager, State};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State, WindowEvent};
+use uninstaller::{
+    InstalledApp, LeftoverCleanReport, LeftoverCleanTarget, LeftoverScanResult, UninstallExecResult,
+};
 
 pub struct AppState {
     pub rules: RwLock<Vec<CleanupRule>>,
@@ -287,17 +293,90 @@ fn rebuild_file_index(
 
 #[tauri::command]
 async fn search_files(
+    app: AppHandle,
     state: State<'_, AppState>,
     request: SearchRequest,
 ) -> Result<SearchResponse, String> {
     let idx = Arc::clone(&state.indexer);
-    tokio::task::spawn_blocking(move || idx.search(&request))
+    tokio::task::spawn_blocking(move || idx.search(Some(&app), &request))
         .await
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn unload_file_index(state: State<'_, AppState>) {
+    state.indexer.unload();
+}
+
+// === APP UNINSTALLER ===
+
+#[tauri::command]
+async fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
+    tokio::task::spawn_blocking(uninstaller::list_installed_apps)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_store_apps() -> Result<Vec<InstalledApp>, String> {
+    tokio::task::spawn_blocking(uninstaller::list_store_apps)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn run_app_uninstall(
+    app: InstalledApp,
+    quiet: bool,
+) -> Result<UninstallExecResult, String> {
+    tokio::task::spawn_blocking(move || uninstaller::run_app_uninstall(&app, quiet))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn scan_app_leftovers(app: InstalledApp) -> Result<LeftoverScanResult, String> {
+    tokio::task::spawn_blocking(move || uninstaller::scan_app_leftovers(&app))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clean_app_leftovers(
+    targets: Vec<LeftoverCleanTarget>,
+) -> Result<LeftoverCleanReport, String> {
+    tokio::task::spawn_blocking(move || uninstaller::clean_leftovers(&targets))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn terminate_app_processes(pids: Vec<u32>) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || uninstaller::terminate_processes(&pids))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_uninstall_entry(registry_key: String) -> Result<(), String> {
+    uninstaller::remove_uninstall_entry(&registry_key)
+}
+
+#[tauri::command]
+fn jump_to_registry_key(registry_key: String) -> Result<(), String> {
+    uninstaller::jump_to_registry_key(&registry_key)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-background-networking --disable-component-update --disable-sync --no-pings --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate",
+        );
+    }
+
     let downloader = Arc::new(DownloadManager::new());
     let indexer = Arc::new(FileIndexer::new());
 
@@ -309,10 +388,8 @@ pub fn run() {
     let state = AppState {
         rules: RwLock::new(cleaner::builtin_rules()),
         downloader,
-        indexer: Arc::clone(&indexer),
+        indexer,
     };
-
-    let auto_idx = Arc::clone(&indexer);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -328,9 +405,82 @@ pub fn run() {
                     let _ = window.set_icon(icon);
                 }
             }
-            // Automatically resume incremental file index watcher on startup (never forces full rescan)
-            auto_idx.start_auto_sync(app.handle().clone());
+
+            // Build Windows System Tray ("隐藏的图标") with Show / Quick Memory Clean / Quit
+            let show_item = MenuItem::with_id(app, "show", "显示 OmniForge", true, None::<&str>)?;
+            let clean_mem_item =
+                MenuItem::with_id(app, "clean_mem", "快速清理内存", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &clean_mem_item, &sep, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("omniforge-tray")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .tooltip("OmniForge")
+                .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                    "show" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "clean_mem" => {
+                        std::thread::spawn(|| {
+                            let opts = MemoryCleanOptions {
+                                working_sets: true,
+                                system_file_cache: true,
+                                standby_list: true,
+                                standby_list_low: false,
+                                modified_page_list: true,
+                                combine_memory_lists: true,
+                            };
+                            let _ = mem_reduct::clean_memory(&opts);
+                        });
+                    }
+                    "quit" => {
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    _ => {}
+                });
+
+            if let Ok(tray_icon) =
+                tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+            {
+                tray_builder = tray_builder.icon(tray_icon);
+            }
+            let _ = tray_builder.build(app)?;
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+                if let Some(state) = window.try_state::<AppState>() {
+                    state.indexer.unload();
+                }
+                system::trim_current_process_working_set();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_system_overview,
@@ -366,6 +516,15 @@ pub fn run() {
             get_index_status,
             rebuild_file_index,
             search_files,
+            unload_file_index,
+            list_installed_apps,
+            list_store_apps,
+            run_app_uninstall,
+            scan_app_leftovers,
+            clean_app_leftovers,
+            terminate_app_processes,
+            remove_uninstall_entry,
+            jump_to_registry_key,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OmniForge");
@@ -395,5 +554,13 @@ mod tests {
         assert!(!disks.is_empty());
         let mem = mem_reduct::get_memory_snapshot();
         assert!(mem.phys_total_bytes > 0);
+    }
+
+    #[test]
+    fn test_list_installed_apps() {
+        let apps = uninstaller::list_installed_apps();
+        let user_apps = apps.iter().filter(|a| a.category == "app").count();
+        println!("Found {} registry entries ({} normal apps)", apps.len(), user_apps);
+        assert!(!apps.is_empty());
     }
 }

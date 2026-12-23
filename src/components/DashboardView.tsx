@@ -3,6 +3,7 @@ import {
   ChevronRight,
   Download,
   MemoryStick,
+  PackageMinus,
   Search,
   Trash2,
 } from "lucide-react";
@@ -20,6 +21,7 @@ import {
 interface DashboardViewProps {
   metrics: LiveMetrics | null;
   disks: PhysicalDiskHealth[];
+  installedAppCount: number;
   downloads: DownloadTask[];
   indexStatus: IndexStatus | null;
   reclaimableBytes: number;
@@ -29,6 +31,7 @@ interface DashboardViewProps {
 export function DashboardView({
   metrics,
   disks,
+  installedAppCount,
   downloads,
   indexStatus,
   reclaimableBytes,
@@ -77,6 +80,31 @@ export function DashboardView({
           </div>
           <div className="text-2xl font-semibold mt-4 tabular-nums tracking-tight">
             {reclaimableBytes > 0 ? formatBytes(reclaimableBytes) : "待扫描"}
+          </div>
+        </button>
+
+        <button
+          onClick={() => onNavigate("uninstaller")}
+          className="win-card win-card-interactive p-5 text-left cursor-pointer group"
+        >
+          <div className="flex items-center justify-between">
+            <span
+              className="inline-flex items-center gap-2 text-xs font-medium"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <PackageMinus
+                className="w-4 h-4 stroke-[1.7]"
+                style={{ color: "var(--accent-text)" }}
+              />
+              应用卸载
+            </span>
+            <ChevronRight
+              className="w-4 h-4 opacity-40 group-hover:opacity-100 transition"
+              style={{ color: "var(--text-secondary)" }}
+            />
+          </div>
+          <div className="text-2xl font-semibold mt-4 tabular-nums tracking-tight">
+            {installedAppCount} 项
           </div>
         </button>
 
@@ -189,7 +217,11 @@ export function DashboardView({
             />
           </div>
           <div className="text-2xl font-semibold mt-4 tabular-nums tracking-tight">
-            {indexedTotal.toLocaleString()}
+            {indexedTotal > 0
+              ? indexedTotal.toLocaleString()
+              : indexStatus?.engine_mode === "LAZY_MIGRATE"
+              ? "已缓存"
+              : "待索引"}
           </div>
         </button>
       </div>

@@ -82,7 +82,8 @@ export function TitleBar({ isDark, onToggleTheme }: TitleBarProps) {
         <button
           onClick={() => win.close()}
           className="win-caption-btn win-caption-close cursor-pointer"
-          aria-label="关闭"
+          title="隐藏到系统托盘"
+          aria-label="隐藏到系统托盘"
         >
           <X className="w-3.5 h-3.5 stroke-[1.6]" />
         </button>

@@ -231,9 +231,78 @@ export interface IndexStatus {
   message: string;
 }
 
+export interface InstalledApp {
+  id: string;
+  name: string;
+  version: string;
+  publisher: string;
+  install_date: string;
+  install_timestamp: number;
+  size_bytes: number;
+  install_location: string;
+  uninstall_string: string;
+  quiet_uninstall_string: string;
+  modify_path: string;
+  url_info: string;
+  registry_key: string;
+  hive: string;
+  subkey_name: string;
+  category: "app" | "system" | "hidden" | "store" | string;
+  is_32bit: boolean;
+  is_recent: boolean;
+  is_store_app: boolean;
+  is_msi: boolean;
+  can_uninstall: boolean;
+}
+
+export interface LeftoverItem {
+  id: string;
+  kind: "dir" | "file" | "reg_key" | "reg_value" | string;
+  path: string;
+  size_bytes: number;
+  reason: string;
+  selected: boolean;
+}
+
+export interface RunningAppProcess {
+  pid: number;
+  name: string;
+  exe_path: string;
+}
+
+export interface LeftoverScanResult {
+  app_id: string;
+  app_name: string;
+  fs_items: LeftoverItem[];
+  reg_items: LeftoverItem[];
+  running_processes: RunningAppProcess[];
+  total_fs_bytes: number;
+  elapsed_ms: number;
+}
+
+export interface LeftoverCleanTarget {
+  kind: string;
+  path: string;
+}
+
+export interface LeftoverCleanReport {
+  deleted_fs: number;
+  scheduled_reboot_fs: number;
+  deleted_reg: number;
+  failed_items: string[];
+  freed_bytes: number;
+}
+
+export interface UninstallExecResult {
+  exit_code: number;
+  launched: boolean;
+  message: string;
+}
+
 export type ActiveTab =
   | "dashboard"
   | "cleaner"
+  | "uninstaller"
   | "downloader"
   | "search"
   | "disk_health"

@@ -5,6 +5,7 @@ import {
   Download,
   LayoutGrid,
   MemoryStick,
+  PackageMinus,
   Search,
   Shield,
   ShieldCheck,
@@ -18,11 +19,13 @@ import { DownloaderView } from "./components/DownloaderView";
 import { MemoryView } from "./components/MemoryView";
 import { SearchView } from "./components/SearchView";
 import { TitleBar } from "./components/TitleBar";
+import { UninstallerView } from "./components/UninstallerView";
 import {
   ActiveTab,
   CleanupRule,
   DownloadTask,
   IndexStatus,
+  InstalledApp,
   LiveMetrics,
   PhysicalDiskHealth,
   RuleScanResult,
@@ -43,6 +46,8 @@ export default function App() {
   const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
   const [disks, setDisks] = useState<PhysicalDiskHealth[]>([]);
   const [refreshingDisks, setRefreshingDisks] = useState(false);
+  const [installedApps, setInstalledApps] = useState<InstalledApp[]>([]);
+  const [loadingApps, setLoadingApps] = useState(false);
   const [rules, setRules] = useState<CleanupRule[]>([]);
   const [scanMap, setScanMap] = useState<Record<string, RuleScanResult>>({});
   const [scanning, setScanning] = useState(false);
@@ -87,23 +92,39 @@ export default function App() {
     }
   }, [notify]);
 
+  const refreshInstalledApps = useCallback(async () => {
+    setLoadingApps(true);
+    try {
+      const list = await invoke<InstalledApp[]>("list_installed_apps");
+      setInstalledApps(list);
+    } catch (e) {
+      notify(String(e), "error");
+    } finally {
+      setLoadingApps(false);
+    }
+  }, [notify]);
+
   const loadBootstrap = useCallback(async () => {
     try {
-      const [sys, theme, ruleList, dlList, idx, diskList] = await Promise.all([
+      const [sys, live, theme, ruleList, dlList, idx, diskList, appList] = await Promise.all([
         invoke<SystemOverview>("get_system_overview"),
+        invoke<LiveMetrics>("get_live_metrics"),
         invoke<WindowsThemeInfo>("get_windows_theme"),
         invoke<CleanupRule[]>("get_cleanup_rules"),
         invoke<DownloadTask[]>("list_downloads"),
         invoke<IndexStatus>("get_index_status"),
         invoke<PhysicalDiskHealth[]>("get_disk_health"),
+        invoke<InstalledApp[]>("list_installed_apps"),
       ]);
       setSystem(sys);
+      setMetrics(live);
       setIsDark(theme.is_dark);
       applyThemeDom(theme.is_dark, theme.accent_hex, theme.accent_light_hex);
       setRules(ruleList);
       setDownloads(dlList);
       setIndexStatus(idx);
       setDisks(diskList);
+      setInstalledApps(appList);
     } catch (e) {
       applyThemeDom(true);
       notify(String(e), "error");
@@ -134,25 +155,21 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("contextmenu", onGlobalContextMenu);
 
-    const pollMetrics = async () => {
-      try {
-        const m = await invoke<LiveMetrics>("get_live_metrics");
-        setMetrics(m);
-      } catch {
-        // ignore
-      }
-    };
-    pollMetrics();
-    const timer = setInterval(pollMetrics, 2000);
-
     return () => {
-      clearInterval(timer);
       unlistenDl.then((f) => f());
       unlistenIdx.then((f) => f());
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("contextmenu", onGlobalContextMenu);
     };
   }, [loadBootstrap]);
+
+  // Refresh one-shot snapshot only when entering Dashboard (no background polling)
+  useEffect(() => {
+    if (tab !== "dashboard") return;
+    invoke<LiveMetrics>("get_live_metrics")
+      .then(setMetrics)
+      .catch(() => {});
+  }, [tab]);
 
   const handleToggleTheme = async () => {
     const next = !isDark;
@@ -224,6 +241,7 @@ export default function App() {
   }[] = [
     { id: "dashboard", label: "概览", icon: LayoutGrid },
     { id: "cleaner", label: "空间清理", icon: Trash2 },
+    { id: "uninstaller", label: "应用卸载", icon: PackageMinus },
     { id: "disk_health", label: "磁盘健康", icon: Activity },
     { id: "memory", label: "内存优化", icon: MemoryStick },
     {
@@ -300,6 +318,7 @@ export default function App() {
             <DashboardView
               metrics={metrics}
               disks={disks}
+              installedAppCount={installedApps.filter((a) => a.category === "app").length}
               downloads={downloads}
               indexStatus={indexStatus}
               reclaimableBytes={reclaimableBytes}
@@ -313,6 +332,14 @@ export default function App() {
               scanning={scanning}
               onScanAll={handleScanAll}
               onCleanedRules={handleCleanedRules}
+              onNotify={notify}
+            />
+          )}
+          {tab === "uninstaller" && (
+            <UninstallerView
+              apps={installedApps}
+              loading={loadingApps}
+              onRefresh={refreshInstalledApps}
               onNotify={notify}
             />
           )}
