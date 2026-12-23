@@ -18,7 +18,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use uninstaller::{
-    InstalledApp, LeftoverCleanReport, LeftoverCleanTarget, LeftoverScanResult, UninstallExecResult,
+    AppIconRequest, InstalledApp, LeftoverCleanReport, LeftoverCleanTarget, LeftoverScanResult,
+    UninstallExecResult,
 };
 
 pub struct AppState {
@@ -184,7 +185,7 @@ async fn add_download_task(
 }
 
 #[tauri::command]
-fn start_download_task(
+async fn start_download_task(
     app: AppHandle,
     state: State<'_, AppState>,
     task_id: String,
@@ -219,8 +220,12 @@ fn pause_all_downloads(app: AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn resume_all_downloads(app: AppHandle, state: State<'_, AppState>) {
+async fn resume_all_downloads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     state.downloader.resume_all(app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -363,8 +368,22 @@ fn remove_uninstall_entry(registry_key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn is_uninstall_entry_present(registry_key: String) -> bool {
+    uninstaller::is_uninstall_entry_present(&registry_key)
+}
+
+#[tauri::command]
 fn jump_to_registry_key(registry_key: String) -> Result<(), String> {
     uninstaller::jump_to_registry_key(&registry_key)
+}
+
+#[tauri::command]
+async fn get_app_icons(
+    requests: Vec<AppIconRequest>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    tokio::task::spawn_blocking(move || uninstaller::get_app_icons(&requests))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -524,7 +543,9 @@ pub fn run() {
             clean_app_leftovers,
             terminate_app_processes,
             remove_uninstall_entry,
+            is_uninstall_entry_present,
             jump_to_registry_key,
+            get_app_icons,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OmniForge");
@@ -562,5 +583,22 @@ mod tests {
         let user_apps = apps.iter().filter(|a| a.category == "app").count();
         println!("Found {} registry entries ({} normal apps)", apps.len(), user_apps);
         assert!(!apps.is_empty());
+
+        let sample_reqs: Vec<AppIconRequest> = apps
+            .iter()
+            .filter(|a| a.category == "app")
+            .take(20)
+            .map(|a| AppIconRequest {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                icon_source: a.icon_source.clone(),
+                install_location: a.install_location.clone(),
+                uninstall_string: a.uninstall_string.clone(),
+                is_store_app: a.is_store_app,
+            })
+            .collect();
+        let icons = uninstaller::get_app_icons(&sample_reqs);
+        println!("Extracted {}/{} native Win32 app icons", icons.len(), sample_reqs.len());
+        assert!(!icons.is_empty());
     }
 }

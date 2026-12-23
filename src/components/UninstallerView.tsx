@@ -17,7 +17,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   InstalledApp,
   LeftoverCleanReport,
@@ -67,10 +67,14 @@ export function UninstallerView({
   const [sortDesc, setSortDesc] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [iconMap, setIconMap] = useState<Record<string, string>>({});
+  const requestedIconsRef = useRef<Set<string>>(new Set());
 
-  // Uninstall + Leftover Wizard modal state
+  // Non-blocking uninstall watcher + post-uninstall confirmation modal + Leftover Wizard modal state
+  const [pendingScanApp, setPendingScanApp] = useState<InstalledApp | null>(null);
+  const [promptScanApp, setPromptScanApp] = useState<InstalledApp | null>(null);
   const [busyApp, setBusyApp] = useState<InstalledApp | null>(null);
-  const [busyStage, setBusyStage] = useState<"uninstalling" | "scanning" | "cleaning" | null>(null);
+  const [busyStage, setBusyStage] = useState<"scanning" | "cleaning" | null>(null);
   const [wizardScan, setWizardScan] = useState<LeftoverScanResult | null>(null);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [wizardReport, setWizardReport] = useState<LeftoverCleanReport | null>(null);
@@ -168,6 +172,91 @@ export function UninstallerView({
     [visibleApps, selectedId]
   );
 
+  // Lazily extract native Win32/Store icons for currently visible apps in parallel batches
+  useEffect(() => {
+    const missing = visibleApps.filter((a) => !requestedIconsRef.current.has(a.id));
+    if (missing.length === 0) return;
+    for (const a of missing) requestedIconsRef.current.add(a.id);
+
+    let active = true;
+    (async () => {
+      const batchSize = 40;
+      for (let i = 0; i < missing.length; i += batchSize) {
+        if (!active) break;
+        const chunk = missing.slice(i, i + batchSize).map((a) => ({
+          id: a.id,
+          name: a.name,
+          icon_source: a.icon_source,
+          install_location: a.install_location,
+          uninstall_string: a.uninstall_string,
+          is_store_app: a.is_store_app,
+        }));
+        try {
+          const map = await invoke<Record<string, string>>("get_app_icons", {
+            requests: chunk,
+          });
+          if (active && Object.keys(map).length > 0) {
+            setIconMap((prev) => ({ ...prev, ...map }));
+          }
+        } catch {
+          // ignore
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [visibleApps]);
+
+  // Lightweight registry-key check ONLY while an uninstaller was just launched:
+  // the moment the app removes its Uninstall registry entry, refresh the list immediately
+  // and pop up the "扫描残留 / 取消" confirmation modal (never hangs on stray child processes).
+  useEffect(() => {
+    if (!pendingScanApp || pendingScanApp.is_store_app || !pendingScanApp.registry_key) {
+      return;
+    }
+    const target = pendingScanApp;
+    let disposed = false;
+    let checking = false;
+    const startedAt = Date.now();
+
+    const checkDone = async () => {
+      if (disposed || checking) return;
+      if (Date.now() - startedAt > 10 * 60 * 1000) {
+        setPendingScanApp(null);
+        return;
+      }
+      checking = true;
+      try {
+        const stillPresent = await invoke<boolean>("is_uninstall_entry_present", {
+          registryKey: target.registry_key,
+        });
+        if (!disposed && !stillPresent) {
+          disposed = true;
+          setPendingScanApp(null);
+          // Brief settle delay so final folder cleanup flushes before refreshing & prompting
+          await new Promise((r) => setTimeout(r, 450));
+          await onRefresh();
+          setSelectedId((cur) => (cur === target.id ? null : cur));
+          setPromptScanApp(target);
+        }
+      } catch {
+        // ignore
+      } finally {
+        checking = false;
+      }
+    };
+
+    const timer = setInterval(checkDone, 900);
+    window.addEventListener("focus", checkDone);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      window.removeEventListener("focus", checkDone);
+    };
+  }, [pendingScanApp, onRefresh]);
+
   const handleSort = (col: SortCol) => {
     if (sortBy === col) setSortDesc((d) => !d);
     else {
@@ -206,30 +295,42 @@ export function UninstallerView({
 
   const handleUninstall = async (app: InstalledApp, quiet = false) => {
     setCtxMenu(null);
-    setBusyApp(app);
-    setBusyStage("uninstalling");
-    setWizardScan(null);
-    setWizardReport(null);
     try {
       const res = await invoke<UninstallExecResult>("run_app_uninstall", {
         app,
         quiet,
       });
+      if (res.cancelled) {
+        onNotify(res.message, "info");
+        return;
+      }
       if (app.is_store_app) {
         onNotify(res.message, "success");
-        setBusyApp(null);
-        setBusyStage(null);
         await loadStoreApps(true);
         return;
       }
-      // Refresh registry list & automatically scan for leftover files / registry entries
-      await onRefresh();
-      await openLeftoverScan(app);
+      // Non-blocking: monitor target registry entry removal, then auto-refresh & prompt "扫描残留 / 取消"
+      setPendingScanApp(app);
+      onNotify(`已启动「${app.name}」卸载程序`, "info");
     } catch (e) {
       onNotify(String(e), "error");
-      setBusyStage(null);
-      setBusyApp(null);
+      await onRefresh();
     }
+  };
+
+  const handleScanPendingLeftovers = async () => {
+    if (!pendingScanApp) return;
+    const target = pendingScanApp;
+    setPendingScanApp(null);
+    await onRefresh();
+    await openLeftoverScan(target);
+  };
+
+  const handleConfirmScanLeftovers = async () => {
+    if (!promptScanApp) return;
+    const target = promptScanApp;
+    setPromptScanApp(null);
+    await openLeftoverScan(target);
   };
 
   const handleForceRemove = async (app: InstalledApp) => {
@@ -325,7 +426,7 @@ export function UninstallerView({
   };
 
   const closeWizard = () => {
-    if (busyStage === "uninstalling" || busyStage === "cleaning") return;
+    if (busyStage === "cleaning") return;
     setBusyApp(null);
     setWizardScan(null);
     setWizardReport(null);
@@ -436,6 +537,48 @@ export function UninstallerView({
         })}
       </div>
 
+      {/* Non-blocking Post-Uninstall Leftover Scan Bar */}
+      {pendingScanApp && (
+        <div
+          className="px-6 py-2.5 border-b flex items-center justify-between gap-3 shrink-0"
+          style={{
+            borderColor: "var(--divider)",
+            background: "var(--subtle-active)",
+          }}
+        >
+          <div className="min-w-0 flex items-center gap-2.5 text-xs">
+            {iconMap[pendingScanApp.id] && (
+              <img
+                src={iconMap[pendingScanApp.id]}
+                alt=""
+                className="w-4 h-4 shrink-0 object-contain"
+                draggable={false}
+              />
+            )}
+            <span className="truncate">
+              已启动 <span className="font-medium">{pendingScanApp.name}</span> 卸载程序，卸载完成后可扫描残留
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={handleScanPendingLeftovers}
+              className="win-btn-accent px-3 h-7 text-xs cursor-pointer"
+            >
+              扫描残留
+            </button>
+            <button
+              onClick={() => {
+                setPendingScanApp(null);
+                onRefresh();
+              }}
+              className="win-btn px-2.5 h-7 text-xs cursor-pointer"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Applications DataGrid */}
       <div className="flex-1 overflow-auto">
         {isBusyLoading && visibleApps.length === 0 ? (
@@ -538,16 +681,25 @@ export function UninstallerView({
                       background: isSel ? "var(--subtle-active)" : undefined,
                     }}
                   >
-                    <td className="py-2.5 px-5">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <Package
-                          className="w-3.5 h-3.5 shrink-0"
-                          style={{
-                            color: app.is_store_app
-                              ? "var(--accent-text)"
-                              : "var(--text-tertiary)",
-                          }}
-                        />
+                    <td className="py-2 px-5">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {iconMap[app.id] ? (
+                          <img
+                            src={iconMap[app.id]}
+                            alt=""
+                            className="w-4 h-4 shrink-0 object-contain rounded-[2px]"
+                            draggable={false}
+                          />
+                        ) : (
+                          <Package
+                            className="w-4 h-4 shrink-0"
+                            style={{
+                              color: app.is_store_app
+                                ? "var(--accent-text)"
+                                : "var(--text-tertiary)",
+                            }}
+                          />
+                        )}
                         <span className="truncate font-medium">{app.name}</span>
                         {app.is_32bit && (
                           <span
@@ -729,6 +881,68 @@ export function UninstallerView({
         </div>
       )}
 
+      {/* Post-Uninstall Confirmation Dialog ("扫描残留" / "取消") */}
+      {promptScanApp && (
+        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
+          <div
+            className="rounded-lg w-full max-w-md shadow-2xl border overflow-hidden"
+            style={{
+              background: "var(--modal-bg)",
+              borderColor: "var(--card-border)",
+            }}
+          >
+            <div
+              className="px-5 h-12 border-b flex items-center justify-between gap-3"
+              style={{ borderColor: "var(--divider)" }}
+            >
+              <div className="min-w-0 flex items-center gap-2.5">
+                {iconMap[promptScanApp.id] && (
+                  <img
+                    src={iconMap[promptScanApp.id]}
+                    alt=""
+                    className="w-4 h-4 shrink-0 object-contain"
+                    draggable={false}
+                  />
+                )}
+                <h2 className="text-sm font-semibold truncate">卸载完成</h2>
+              </div>
+              <button
+                onClick={() => setPromptScanApp(null)}
+                className="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-4 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                {promptScanApp.name}
+              </span>{" "}
+              已完成卸载，是否立即扫描残留文件与注册表项？
+            </div>
+
+            <div
+              className="px-5 h-12 border-t flex items-center justify-end gap-2"
+              style={{ borderColor: "var(--divider)" }}
+            >
+              <button
+                onClick={() => setPromptScanApp(null)}
+                className="win-btn px-4 h-8 text-xs cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleConfirmScanLeftovers}
+                className="win-btn-accent px-4 h-8 text-xs cursor-pointer"
+              >
+                扫描残留
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Fluent Uninstall & Leftover Cleanup Wizard Modal */}
       {busyApp && (
         <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
@@ -744,14 +958,22 @@ export function UninstallerView({
               className="px-5 h-13 shrink-0 border-b flex items-center justify-between gap-3"
               style={{ borderColor: "var(--divider)" }}
             >
-              <div className="min-w-0 flex items-center gap-2">
+              <div className="min-w-0 flex items-center gap-2.5">
+                {iconMap[busyApp.id] && (
+                  <img
+                    src={iconMap[busyApp.id]}
+                    alt=""
+                    className="w-4 h-4 shrink-0 object-contain"
+                    draggable={false}
+                  />
+                )}
                 <h2 className="text-sm font-semibold truncate">
                   残留清理 · {busyApp.name}
                 </h2>
               </div>
               <button
                 onClick={closeWizard}
-                disabled={busyStage === "uninstalling" || busyStage === "cleaning"}
+                disabled={busyStage === "cleaning"}
                 className="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
                 style={{ color: "var(--text-secondary)" }}
               >
@@ -761,13 +983,6 @@ export function UninstallerView({
 
             {/* Modal Body */}
             <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
-              {busyStage === "uninstalling" && (
-                <div className="py-12 flex flex-col items-center justify-center gap-3">
-                  <Loader2 className="w-6 h-6 animate-spin" style={{ color: "var(--accent)" }} />
-                  <span>正在运行内置卸载程序，完成后自动扫描残留…</span>
-                </div>
-              )}
-
               {busyStage === "scanning" && (
                 <div className="py-12 flex flex-col items-center justify-center gap-3">
                   <Loader2 className="w-6 h-6 animate-spin" style={{ color: "var(--accent)" }} />
@@ -980,7 +1195,7 @@ export function UninstallerView({
                 <>
                   <button
                     onClick={closeWizard}
-                    disabled={busyStage === "uninstalling" || busyStage === "cleaning"}
+                    disabled={busyStage === "cleaning"}
                     className="win-btn px-4 h-8 text-xs cursor-pointer"
                   >
                     取消

@@ -1,11 +1,19 @@
 use crate::system::expand_env_vars;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use parking_lot::RwLock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
+
+fn icon_cache() -> &'static RwLock<HashMap<String, Option<String>>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledApp {
@@ -17,6 +25,7 @@ pub struct InstalledApp {
     pub install_timestamp: i64,
     pub size_bytes: u64,
     pub install_location: String,
+    pub icon_source: String,
     pub uninstall_string: String,
     pub quiet_uninstall_string: String,
     pub modify_path: String,
@@ -79,7 +88,18 @@ pub struct LeftoverCleanReport {
 pub struct UninstallExecResult {
     pub exit_code: i32,
     pub launched: bool,
+    pub cancelled: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppIconRequest {
+    pub id: String,
+    pub name: String,
+    pub icon_source: String,
+    pub install_location: String,
+    pub uninstall_string: String,
+    pub is_store_app: bool,
 }
 
 /// Protected vendor/system names that must NEVER be matched as standalone leftover folder/key names
@@ -632,6 +652,7 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
                 install_timestamp,
                 size_bytes: estimated_kb.saturating_mul(1024),
                 install_location,
+                icon_source: display_icon.trim().to_string(),
                 uninstall_string,
                 quiet_uninstall_string,
                 modify_path,
@@ -678,11 +699,27 @@ $ErrorActionPreference = 'SilentlyContinue'
 $pkgs = Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.IsResourcePackage -and $_.SignatureKind -ne 'System' }
 $out = foreach ($p in $pkgs) {
     $name = $p.Name
+    $logo = ''
     if ($p.InstallLocation -and (Test-Path (Join-Path $p.InstallLocation 'AppxManifest.xml'))) {
         try {
             [xml]$m = Get-Content -LiteralPath (Join-Path $p.InstallLocation 'AppxManifest.xml') -Raw
             $dn = $m.Package.Properties.DisplayName
             if ($dn -and -not $dn.StartsWith('ms-resource:')) { $name = $dn }
+            $logoRel = $m.Package.Properties.Logo
+            if (-not $logoRel) { $logoRel = $m.Package.Applications.Application.VisualElements.Square44x44Logo }
+            if ($logoRel) {
+                $cand = Join-Path $p.InstallLocation $logoRel
+                if (Test-Path $cand) { $logo = $cand }
+                else {
+                    $dir = Split-Path $cand -Parent
+                    $base = [IO.Path]::GetFileNameWithoutExtension($cand)
+                    $ext = [IO.Path]::GetExtension($cand)
+                    if (Test-Path $dir) {
+                        $hit = Get-ChildItem -LiteralPath $dir -Filter "$base*$ext" | Sort-Object Length -Descending | Select-Object -First 1
+                        if ($hit) { $logo = $hit.FullName }
+                    }
+                }
+            }
         } catch {}
     }
     [PSCustomObject]@{
@@ -692,6 +729,7 @@ $out = foreach ($p in $pkgs) {
         version = [string]$p.Version
         publisher = ($p.Publisher -replace '^CN=([^,]+).*$','$1')
         location = [string]$p.InstallLocation
+        logo = $logo
         non_removable = [bool]$p.NonRemovable
     }
 }
@@ -725,6 +763,7 @@ if ($out) { $out | ConvertTo-Json -Depth 3 -Compress } else { '[]' }
         version: Option<String>,
         publisher: Option<String>,
         location: Option<String>,
+        logo: Option<String>,
         non_removable: Option<bool>,
     }
 
@@ -756,6 +795,7 @@ if ($out) { $out | ConvertTo-Json -Depth 3 -Compress } else { '[]' }
                 install_timestamp: 0,
                 size_bytes: 0,
                 install_location: loc,
+                icon_source: p.logo.unwrap_or_default(),
                 uninstall_string: format!("Remove-AppxPackage -Package \"{}\"", full_name),
                 quiet_uninstall_string: String::new(),
                 modify_path: String::new(),
@@ -811,7 +851,7 @@ fn split_cmd_exe_args(raw_cmd: &str) -> (String, String) {
     }
 }
 
-/// Runs the built-in uninstaller (Win32 exe/MSI or Store Remove-AppxPackage) and waits for exit.
+/// Launches the built-in uninstaller without blocking on detached child processes.
 #[cfg(windows)]
 pub fn run_app_uninstall(app: &InstalledApp, quiet: bool) -> Result<UninstallExecResult, String> {
     if app.is_store_app {
@@ -839,6 +879,7 @@ pub fn run_app_uninstall(app: &InstalledApp, quiet: bool) -> Result<UninstallExe
             return Ok(UninstallExecResult {
                 exit_code: 0,
                 launched: true,
+                cancelled: false,
                 message: "已卸载商店应用".into(),
             });
         }
@@ -855,7 +896,7 @@ pub fn run_app_uninstall(app: &InstalledApp, quiet: bool) -> Result<UninstallExe
     } else if !app.uninstall_string.is_empty() {
         app.uninstall_string.clone()
     } else {
-        return Err("该程序没有内置卸载命令，可使用「强制扫描残留」进行清理".into());
+        return Err("该程序没有内置卸载命令，可使用「强制删除」进行清理".into());
     };
 
     let (mut exe, mut args) = split_cmd_exe_args(&raw_cmd);
@@ -863,19 +904,21 @@ pub fn run_app_uninstall(app: &InstalledApp, quiet: bool) -> Result<UninstallExe
         || exe.eq_ignore_ascii_case("msiexec")
     {
         exe = "msiexec.exe".to_string();
-        // Convert MSI repair/install flag `/I{GUID}` to uninstall `/X{GUID}`
         args = args.replace("/I{", "/X{").replace("/i{", "/X{");
-        if quiet && !args.to_ascii_lowercase().contains("/qn") && !args.to_ascii_lowercase().contains("/quiet") {
+        if quiet
+            && !args.to_ascii_lowercase().contains("/qn")
+            && !args.to_ascii_lowercase().contains("/quiet")
+        {
             args.push_str(" /qn /norestart");
         }
+    } else if exe.contains('\\') && !Path::new(&exe).exists() {
+        return Err("卸载程序文件不存在（可能已卸载），已建议刷新列表或使用「强制删除」".into());
     }
 
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let file_w: Vec<u16> = OsStr::new(&exe).encode_wide().chain(Some(0)).collect();
@@ -883,7 +926,6 @@ pub fn run_app_uninstall(app: &InstalledApp, quiet: bool) -> Result<UninstallExe
 
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
         lpFile: PCWSTR(file_w.as_ptr()),
         lpParameters: if args.is_empty() {
             PCWSTR::null()
@@ -895,24 +937,379 @@ pub fn run_app_uninstall(app: &InstalledApp, quiet: bool) -> Result<UninstallExe
     };
 
     unsafe {
-        ShellExecuteExW(&mut sei).map_err(|e| format!("启动卸载程序失败: {e}"))?;
-        let mut exit_code = 0u32;
-        if !sei.hProcess.is_invalid() {
-            let _ = WaitForSingleObject(sei.hProcess, INFINITE);
-            let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
-            let _ = CloseHandle(sei.hProcess);
+        if let Err(e) = ShellExecuteExW(&mut sei) {
+            let code = e.code().0 as u32 & 0xFFFF;
+            if code == 1223 {
+                return Ok(UninstallExecResult {
+                    exit_code: 1223,
+                    launched: false,
+                    cancelled: true,
+                    message: "已取消卸载".into(),
+                });
+            }
+            return Err(format!("启动卸载程序失败: {e}"));
         }
-        Ok(UninstallExecResult {
-            exit_code: exit_code as i32,
-            launched: true,
-            message: format!("卸载程序已结束 (代码 {})", exit_code as i32),
-        })
     }
+
+    Ok(UninstallExecResult {
+        exit_code: 0,
+        launched: true,
+        cancelled: false,
+        message: "已启动卸载程序".into(),
+    })
 }
 
 #[cfg(not(windows))]
 pub fn run_app_uninstall(_app: &InstalledApp, _quiet: bool) -> Result<UninstallExecResult, String> {
     Err("仅支持 Windows".into())
+}
+
+// === NATIVE WIN32 APP ICON EXTRACTION ===
+
+fn parse_icon_spec(raw: &str) -> Option<(String, i32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (path_part, index) = if let Some((left, right)) = trimmed.rsplit_once(',') {
+        if let Ok(idx) = right.trim().parse::<i32>() {
+            (left.trim(), idx)
+        } else {
+            (trimmed, 0)
+        }
+    } else {
+        (trimmed, 0)
+    };
+    let clean = expand_env_vars(path_part.trim_matches('"').trim());
+    if clean.is_empty() {
+        None
+    } else {
+        Some((clean, index))
+    }
+}
+
+fn find_fallback_exe_in_dir(dir: &str, app_name: &str) -> Option<String> {
+    if !is_safe_app_dir(dir) {
+        return None;
+    }
+    let root = Path::new(dir);
+    if !root.is_dir() {
+        return None;
+    }
+    let name_tokens: Vec<String> = app_name
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut best: Option<(i32, u64, String)> = None;
+    for entry in WalkDir::new(root).max_depth(2).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "exe" && ext != "ico" {
+            continue;
+        }
+        let fname = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if fname.starts_with("unins")
+            || fname.contains("uninstall")
+            || fname.contains("crash")
+            || fname.contains("vc_redist")
+            || fname.contains("dxsetup")
+            || fname == "update"
+            || fname == "updater"
+            || fname == "elevate"
+        {
+            continue;
+        }
+        let mut score = if ext == "exe" { 10 } else { 5 };
+        if entry.depth() == 1 {
+            score += 5;
+        }
+        if name_tokens.iter().any(|t| fname.contains(t.as_str())) {
+            score += 20;
+        }
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let path_str = path.to_string_lossy().to_string();
+        if best
+            .as_ref()
+            .map(|(bs, bsz, _)| (score, size) > (*bs, *bsz))
+            .unwrap_or(true)
+        {
+            best = Some((score, size, path_str));
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
+#[cfg(windows)]
+fn hicon_to_png_data_url(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<String> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+
+    if hicon.is_invalid() {
+        return None;
+    }
+
+    unsafe {
+        let mut info = ICONINFO::default();
+        if GetIconInfo(hicon, &mut info).is_err() {
+            return None;
+        }
+
+        let result = (|| -> Option<String> {
+            let mut bm = BITMAP::default();
+            let has_color = !info.hbmColor.is_invalid();
+            let target_bmp = if has_color {
+                info.hbmColor
+            } else {
+                info.hbmMask
+            };
+            if target_bmp.is_invalid() {
+                return None;
+            }
+            let got = GetObjectW(
+                HGDIOBJ(target_bmp.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            );
+            if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+                return None;
+            }
+            let w = bm.bmWidth as usize;
+            let h = if has_color {
+                bm.bmHeight as usize
+            } else {
+                (bm.bmHeight as usize / 2).max(1)
+            };
+            if w > 256 || h > 256 {
+                return None;
+            }
+
+            let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return None;
+            }
+
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut pixels = vec![0u8; w * h * 4];
+            let lines = GetDIBits(
+                hdc,
+                target_bmp,
+                0,
+                h as u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            if lines == 0 {
+                let _ = DeleteDC(hdc);
+                return None;
+            }
+
+            // Legacy non-alpha icons store transparency in hbmMask
+            let all_zero_alpha = pixels.chunks_exact(4).all(|px| px[3] == 0);
+            if all_zero_alpha && has_color && !info.hbmMask.is_invalid() {
+                let mut mask_pixels = vec![0u8; w * h * 4];
+                let mlines = GetDIBits(
+                    hdc,
+                    info.hbmMask,
+                    0,
+                    h as u32,
+                    Some(mask_pixels.as_mut_ptr().cast()),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                if mlines > 0 {
+                    for (px, mpx) in pixels.chunks_exact_mut(4).zip(mask_pixels.chunks_exact(4)) {
+                        px[3] = if mpx[0] == 0 { 255 } else { 0 };
+                    }
+                } else {
+                    for px in pixels.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+            }
+            let _ = DeleteDC(hdc);
+
+            // Convert BGRA -> RGBA
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+
+            let mut png_bytes = Vec::with_capacity(2048);
+            {
+                let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_compression(png::Compression::Fast);
+                let mut writer = enc.write_header().ok()?;
+                writer.write_image_data(&pixels).ok()?;
+            }
+            Some(format!("data:image/png;base64,{}", BASE64.encode(&png_bytes)))
+        })();
+
+        if !info.hbmColor.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+        }
+        result
+    }
+}
+
+#[cfg(windows)]
+fn extract_icon_data_url_from_file(path: &str, index: i32) -> Option<String> {
+    let p = Path::new(path);
+    if !p.exists() {
+        return None;
+    }
+
+    // Direct PNG/WebP/JPG/SVG logo (e.g. Microsoft Store apps)
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "png" {
+        if let Ok(bytes) = fs::read(p) {
+            if bytes.len() <= 512 * 1024 {
+                return Some(format!("data:image/png;base64,{}", BASE64.encode(&bytes)));
+            }
+        }
+    }
+
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::UI::Shell::{
+        ExtractIconExW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+
+    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let mut hicon = HICON::default();
+        let count = ExtractIconExW(PCWSTR(wide.as_ptr()), index, Some(&mut hicon), None, 1);
+        if count > 0 && !hicon.is_invalid() {
+            let png = hicon_to_png_data_url(hicon);
+            let _ = DestroyIcon(hicon);
+            if png.is_some() {
+                return png;
+            }
+        }
+
+        // Fallback via Shell icon lookup (handles .ico, .exe without explicit index, etc.)
+        let mut sfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if res != 0 && !sfi.hIcon.is_invalid() {
+            let png = hicon_to_png_data_url(sfi.hIcon);
+            let _ = DestroyIcon(sfi.hIcon);
+            return png;
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_single_app_icon(req: &AppIconRequest) -> Option<String> {
+    // 1. Explicit DisplayIcon or Store PNG logo
+    if let Some((path, idx)) = parse_icon_spec(&req.icon_source) {
+        if let Some(url) = extract_icon_data_url_from_file(&path, idx) {
+            return Some(url);
+        }
+    }
+
+    // 2. Main executable inside InstallLocation
+    if let Some(exe) = find_fallback_exe_in_dir(&req.install_location, &req.name) {
+        if let Some(url) = extract_icon_data_url_from_file(&exe, 0) {
+            return Some(url);
+        }
+    }
+
+    // 3. Executable from UninstallString (ignoring generic msiexec/cmd/powershell)
+    if let Some(exe) = extract_exe_from_command(&req.uninstall_string) {
+        let low = exe.to_ascii_lowercase();
+        if !low.contains("msiexec") && !low.contains("cmd.exe") && !low.contains("powershell") {
+            if let Some(url) = extract_icon_data_url_from_file(&exe, 0) {
+                return Some(url);
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(windows)]
+pub fn get_app_icons(requests: &[AppIconRequest]) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(requests.len());
+    let mut missing = Vec::new();
+
+    {
+        let cache = icon_cache().read();
+        for req in requests {
+            if let Some(cached) = cache.get(&req.id) {
+                if let Some(ref url) = cached {
+                    out.insert(req.id.clone(), url.clone());
+                }
+            } else {
+                missing.push(req);
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        let resolved: Vec<(String, Option<String>)> = missing
+            .into_par_iter()
+            .map(|req| (req.id.clone(), resolve_single_app_icon(req)))
+            .collect();
+
+        let mut cache = icon_cache().write();
+        for (id, icon_opt) in resolved {
+            if let Some(ref url) = icon_opt {
+                out.insert(id.clone(), url.clone());
+            }
+            cache.insert(id, icon_opt);
+        }
+    }
+
+    out
+}
+
+#[cfg(not(windows))]
+pub fn get_app_icons(_requests: &[AppIconRequest]) -> HashMap<String, String> {
+    HashMap::new()
 }
 
 /// Finds running processes whose executable lives inside the target app's install directory.
@@ -1726,6 +2123,37 @@ pub fn clean_leftovers(targets: &[LeftoverCleanTarget]) -> LeftoverCleanReport {
         failed_items,
         freed_bytes,
     }
+}
+
+#[cfg(windows)]
+pub fn is_uninstall_entry_present(registry_key: &str) -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    };
+
+    let Some((root, rest, is_32)) = parse_reg_root(registry_key) else {
+        return false;
+    };
+    let subkey_actual = if is_32 {
+        format!(r"SOFTWARE\{}", rest)
+    } else {
+        rest.to_string()
+    };
+    let sam = if root == HKEY_LOCAL_MACHINE {
+        if is_32 {
+            KEY_READ | KEY_WOW64_32KEY
+        } else {
+            KEY_READ | KEY_WOW64_64KEY
+        }
+    } else {
+        KEY_READ
+    };
+    reg_key_exists(root, &subkey_actual, sam)
+}
+
+#[cfg(not(windows))]
+pub fn is_uninstall_entry_present(_registry_key: &str) -> bool {
+    false
 }
 
 #[cfg(windows)]

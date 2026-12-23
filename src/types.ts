@@ -201,6 +201,7 @@ export interface ProbeResult {
   content_type: string;
   category: string;
   suggested_dir: string;
+  effective_referer: string | null;
 }
 
 export interface SearchItem {
@@ -240,6 +241,7 @@ export interface InstalledApp {
   install_timestamp: number;
   size_bytes: number;
   install_location: string;
+  icon_source: string;
   uninstall_string: string;
   quiet_uninstall_string: string;
   modify_path: string;
@@ -296,6 +298,7 @@ export interface LeftoverCleanReport {
 export interface UninstallExecResult {
   exit_code: number;
   launched: boolean;
+  cancelled: boolean;
   message: string;
 }
 

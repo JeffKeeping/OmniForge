@@ -2456,8 +2456,9 @@ dependencies = [
 
 [[package]]
 name = "omniforge"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
+ "base64 0.22.1",
  "bincode",
  "chrono",
  "dirs 5.0.1",
@@ -2466,6 +2467,7 @@ dependencies = [
  "hex",
  "jwalk",
  "parking_lot",
+ "png",
  "rayon",
  "regex",
  "reqwest 0.12.28",

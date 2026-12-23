@@ -139,6 +139,9 @@ export function DownloaderView({
       setProbeInfo(info);
       setFilename(info.filename);
       setSaveDir(info.suggested_dir);
+      if (!referer.trim() && info.effective_referer) {
+        setReferer(info.effective_referer);
+      }
     } catch (e) {
       onNotify(String(e), "error");
     } finally {
@@ -602,7 +605,7 @@ export function DownloaderView({
                   <input
                     type="range"
                     min={1}
-                    max={32}
+                    max={64}
                     value={threads}
                     onChange={(e) => setThreads(Number(e.target.value))}
                     className="w-full"

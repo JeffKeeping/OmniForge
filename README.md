@@ -28,8 +28,8 @@
 - 彻底剔除高风险破坏性项；清理完成后自动清理空子目录、取消已清理项勾选并保留清晰状态反馈，不强制重复扫描。
 
 ### 2. 应用卸载与深度残留清理
-- 直接枚举 Windows 64 位、32 位（WOW6432Node）、当前用户注册表卸载项以及按需读取 Microsoft Store / MSIX 商店应用，支持按应用程序、最近安装、商店应用、系统组件与隐藏组件分类检索。
-- 支持标准卸载、静默卸载与强制删除痕迹；标准卸载完成后自动触发深度残留扫描，覆盖安装目录、AppData/LocalAppData/ProgramData、桌面与开始菜单快捷方式、软件注册表键、自启动项与 MUI 缓存。
+- 直接枚举 Windows 64 位、32 位（WOW6432Node）、当前用户注册表卸载项以及按需读取 Microsoft Store / MSIX 商店应用，通过 Win32 `ExtractIconExW` / `SHGetFileInfoW` + GDI 并行提取并缓存原生应用图标，支持按应用程序、最近安装、商店应用、系统组件与隐藏组件分类检索。
+- 支持标准卸载、静默卸载与强制删除痕迹；启动内置卸载程序后非阻塞监测注册表条目变更，卸载完毕自动刷新列表并弹出「扫描残留 / 取消」确认框，深度扫描安装目录、AppData/LocalAppData/ProgramData、桌面与开始菜单快捷方式、软件注册表键、自启动项与 MUI 缓存。
 - 自动检测安装目录下的运行中占用进程并提供一键终止；无法即时删除的占用文件自动调用 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)` 安排重启删除；支持一键定位安装目录与直接跳转注册表编辑器（`regedit`）。
 
 ### 3. 磁盘健康 (NVMe / SATA SMART)
@@ -41,8 +41,8 @@
 - 支持 6 大内存区域清理（工作集、系统文件缓存、备用内存列表、低优先级备用列表、已修改页列表、物理内存页合并）、可选超阈值/定时自动清理、清理记录统计及高占用进程工作集单独释放；默认无后台常驻轮询。
 
 ### 5. 多线程高速下载
-- 纯用户态 `Tokio + Reqwest (HTTP/2 + rustls)` 引擎，零内核网络驱动，彻底避免内核隔离冲突。
-- 支持最高 32 线程 HTTP Range 并发分片直写（免二次合并）、分片进度实时可视化、断点续传持久化、断流指数退避自动重试、单任务限速、批量多链接入队、剪贴板链接嗅探、SHA-256 校验及 64-bit 浏览器 Native Messaging 桥接清单导出。
+- 纯用户态 `Tokio + Reqwest (rustls)` 多 TCP 连接池引擎，零内核网络驱动，彻底避免内核隔离冲突。
+- 支持最高 **64 线程**独立 TCP 连接并行 HTTP Range 分片、**动态任务窃取**（空闲线程实时切分慢分片消除尾段卡顿）、512 KB 异步合并写盘与 NTFS 稀疏瞬时预分配、跨域名重定向 Referer 保护与 **403 防盗链智能 Referer 自动回退**、断点续传持久化、断流重试、单任务限速、批量入队、剪贴板链接嗅探、SHA-256 校验及 64-bit 浏览器 Native Messaging 桥接清单导出。
 
 ### 6. 瞬时文件搜索
 - 管理员模式下调用 Win32 `DeviceIoControl(FSCTL_ENUM_USN_DATA / FSCTL_QUERY_USN_JOURNAL)` 毫秒级直读 NTFS 主文件表（MFT）；标准权限下自动无缝降级为多线程并行遍历。
@@ -77,7 +77,7 @@ OmniForge
         ├── uninstaller.rs       # 注册表三路枚举、Store 应用管理、深度残留扫描与重启延迟删除
         ├── disk_health.rs       # IOCTL NVMe Log Page 0x02 & SATA SMART 直读解析
         ├── mem_reduct.rs        # NtSetSystemInformation 内存列表清理 + Top 进程工作集管理
-        ├── downloader.rs        # HTTP/2 多分片直写、指数退避重试、断点持久化与 SHA-256
+        ├── downloader.rs        # 独立多 TCP 64 线程动态窃取、403 智能 Referer、稀疏预分配与 SHA-256
         ├── indexer.rs           # NTFS MFT 枚举 + 紧凑 Arena 持久化 + 按需加载卸载
         └── system.rs            # Windows 主题/强调色、UAC 提权、Shell 属性弹窗与工作集归还
 ```
