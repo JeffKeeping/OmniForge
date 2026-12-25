@@ -5,25 +5,25 @@
     --win-accent: #0067c0;
     --win-accent-light: #60cdff;
 
-    /* Windows 11 Fluent 2 Light Tokens */
+    /* Solid Opaque Fluent 2 Light Tokens (Default for Windows 10 / Transparency Off / Pre-init) */
     --mica-fallback: #f3f3f3;
-    --layer-bg: rgba(249, 249, 249, 0.72);
-    --layer-border: rgba(0, 0, 0, 0.06);
-    --card-bg: rgba(255, 255, 255, 0.72);
-    --card-bg-hover: rgba(255, 255, 255, 0.92);
-    --card-border: rgba(0, 0, 0, 0.065);
-    --subtle-hover: rgba(0, 0, 0, 0.038);
-    --subtle-active: rgba(0, 0, 0, 0.055);
-    --control-bg: rgba(255, 255, 255, 0.74);
-    --control-bg-hover: rgba(249, 249, 249, 0.96);
-    --control-border: rgba(0, 0, 0, 0.08);
-    --control-border-bottom: rgba(0, 0, 0, 0.16);
-    --input-bg: rgba(255, 255, 255, 0.78);
+    --layer-bg: #fafafa;
+    --layer-border: rgba(0, 0, 0, 0.08);
+    --card-bg: #ffffff;
+    --card-bg-hover: #fcfcfc;
+    --card-border: rgba(0, 0, 0, 0.075);
+    --subtle-hover: rgba(0, 0, 0, 0.042);
+    --subtle-active: rgba(0, 0, 0, 0.065);
+    --control-bg: #ffffff;
+    --control-bg-hover: #f7f7f7;
+    --control-border: rgba(0, 0, 0, 0.09);
+    --control-border-bottom: rgba(0, 0, 0, 0.17);
+    --input-bg: #ffffff;
     --input-border-bottom: rgba(0, 0, 0, 0.45);
-    --divider: rgba(0, 0, 0, 0.065);
+    --divider: rgba(0, 0, 0, 0.07);
     --track-bg: rgba(0, 0, 0, 0.08);
     --modal-bg: #f9f9f9;
-    --table-head-bg: rgba(243, 243, 243, 0.85);
+    --table-head-bg: #f4f4f4;
     --text-primary: rgba(0, 0, 0, 0.9);
     --text-secondary: rgba(0, 0, 0, 0.62);
     --text-tertiary: rgba(0, 0, 0, 0.44);
@@ -42,26 +42,39 @@
     -webkit-font-smoothing: antialiased;
   }
 
+  /* Translucent Mica Light overrides ONLY when Windows 11 DWM Mica is verified active */
+  :root.mica-active {
+    --layer-bg: rgba(249, 249, 249, 0.72);
+    --layer-border: rgba(0, 0, 0, 0.06);
+    --card-bg: rgba(255, 255, 255, 0.72);
+    --card-bg-hover: rgba(255, 255, 255, 0.92);
+    --card-border: rgba(0, 0, 0, 0.065);
+    --control-bg: rgba(255, 255, 255, 0.74);
+    --control-bg-hover: rgba(249, 249, 249, 0.96);
+    --input-bg: rgba(255, 255, 255, 0.78);
+    --table-head-bg: rgba(243, 243, 243, 0.85);
+  }
+
   :root.dark {
-    /* Windows 11 Fluent 2 Dark Tokens */
+    /* Solid Opaque Fluent 2 Dark Tokens (Default for Windows 10 / Transparency Off) */
     --mica-fallback: #202020;
-    --layer-bg: rgba(40, 40, 40, 0.52);
-    --layer-border: rgba(255, 255, 255, 0.065);
-    --card-bg: rgba(255, 255, 255, 0.052);
-    --card-bg-hover: rgba(255, 255, 255, 0.082);
-    --card-border: rgba(255, 255, 255, 0.075);
-    --subtle-hover: rgba(255, 255, 255, 0.055);
-    --subtle-active: rgba(255, 255, 255, 0.075);
-    --control-bg: rgba(255, 255, 255, 0.062);
-    --control-bg-hover: rgba(255, 255, 255, 0.095);
-    --control-border: rgba(255, 255, 255, 0.085);
-    --control-border-bottom: rgba(255, 255, 255, 0.12);
-    --input-bg: rgba(255, 255, 255, 0.055);
+    --layer-bg: #272727;
+    --layer-border: rgba(255, 255, 255, 0.08);
+    --card-bg: #303030;
+    --card-bg-hover: #373737;
+    --card-border: rgba(255, 255, 255, 0.085);
+    --subtle-hover: rgba(255, 255, 255, 0.06);
+    --subtle-active: rgba(255, 255, 255, 0.085);
+    --control-bg: #333333;
+    --control-bg-hover: #3c3c3c;
+    --control-border: rgba(255, 255, 255, 0.095);
+    --control-border-bottom: rgba(255, 255, 255, 0.14);
+    --input-bg: #2d2d2d;
     --input-border-bottom: rgba(255, 255, 255, 0.52);
-    --divider: rgba(255, 255, 255, 0.075);
+    --divider: rgba(255, 255, 255, 0.08);
     --track-bg: rgba(255, 255, 255, 0.1);
     --modal-bg: #2c2c2c;
-    --table-head-bg: rgba(34, 34, 34, 0.82);
+    --table-head-bg: #242424;
     --text-primary: rgba(255, 255, 255, 0.96);
     --text-secondary: rgba(255, 255, 255, 0.72);
     --text-tertiary: rgba(255, 255, 255, 0.5);
@@ -78,14 +91,53 @@
     color-scheme: dark;
   }
 
+  /* Translucent Mica Dark overrides ONLY when Windows 11 DWM Mica is verified active */
+  :root.dark.mica-active {
+    --layer-bg: rgba(40, 40, 40, 0.52);
+    --layer-border: rgba(255, 255, 255, 0.065);
+    --card-bg: rgba(255, 255, 255, 0.052);
+    --card-bg-hover: rgba(255, 255, 255, 0.082);
+    --card-border: rgba(255, 255, 255, 0.075);
+    --control-bg: rgba(255, 255, 255, 0.062);
+    --control-bg-hover: rgba(255, 255, 255, 0.095);
+    --input-bg: rgba(255, 255, 255, 0.055);
+    --table-head-bg: rgba(34, 34, 34, 0.82);
+  }
+
   html,
   body,
   #root {
     height: 100%;
     width: 100%;
     margin: 0;
-    background: transparent;
+    background: var(--mica-fallback);
     color: var(--text-primary);
+  }
+
+  /* Crisp outer frame hairline on Windows 10 borderless opaque mode */
+  html:not(.mica-active):not(.tray-root) #root {
+    box-shadow: inset 0 0 0 1px var(--layer-border);
+  }
+
+  /* Transparent root ONLY when Win11 Mica is genuinely active or inside the floating tray flyout */
+  html.mica-active,
+  html.mica-active body,
+  html.mica-active #root,
+  html.tray-root,
+  html.tray-root body,
+  html.tray-root #root {
+    background: transparent;
+  }
+
+  *,
+  *::before,
+  *::after {
+    corner-shape: squircle;
+  }
+
+  .rounded-full,
+  [class*="rounded-full"] {
+    corner-shape: round;
   }
 
   * {
@@ -103,6 +155,7 @@
   ::-webkit-scrollbar-thumb {
     background: var(--scroll-thumb);
     border-radius: 9999px;
+    corner-shape: round;
   }
   ::-webkit-scrollbar-thumb:hover {
     background: var(--scroll-thumb-hover);
@@ -118,14 +171,16 @@
   background: var(--layer-bg);
   border-top: 1px solid var(--layer-border);
   border-left: 1px solid var(--layer-border);
-  border-top-left-radius: 8px;
+  border-top-left-radius: 14px;
+  corner-shape: squircle;
 }
 
 /* WinUI 3 Card */
 .win-card {
   background: var(--card-bg);
   border: 1px solid var(--card-border);
-  border-radius: 8px;
+  border-radius: 12px;
+  corner-shape: squircle;
   transition: background-color 140ms cubic-bezier(0, 0, 0, 1),
     border-color 140ms cubic-bezier(0, 0, 0, 1),
     transform 160ms cubic-bezier(0, 0, 0, 1),
@@ -158,15 +213,21 @@
   animation: winPageEnter 180ms cubic-bezier(0, 0, 0, 1) both;
 }
 
-/* WinUI 3 Flyout Surface (System Tray Right-Click Menu) */
+/* WinUI 3 Flyout Surface (System Tray Right-Click Menu: opaque on Win10, Acrylic on Win11) */
 .win-flyout-surface {
-  background: rgba(248, 248, 250, 0.92);
+  background: #f9f9fb;
   border: 1px solid var(--card-border);
-  border-radius: 10px;
+  border-radius: 14px;
+  corner-shape: squircle;
+}
+:root.dark .win-flyout-surface {
+  background: #28282c;
+}
+:root.mica-active .win-flyout-surface {
+  background: rgba(248, 248, 250, 0.92);
   backdrop-filter: blur(28px) saturate(1.25);
 }
-
-:root.dark .win-flyout-surface {
+:root.dark.mica-active .win-flyout-surface {
   background: rgba(40, 40, 44, 0.90);
 }
 
@@ -174,6 +235,8 @@
 .win-pill-safe {
   background: rgba(15, 123, 15, 0.11);
   color: var(--success);
+  border-radius: 6px;
+  corner-shape: squircle;
 }
 :root.dark .win-pill-safe {
   background: rgba(108, 203, 95, 0.16);
@@ -182,6 +245,8 @@
 .win-pill-rec {
   background: rgba(0, 103, 192, 0.10);
   color: var(--accent-text);
+  border-radius: 6px;
+  corner-shape: squircle;
 }
 :root.dark .win-pill-rec {
   background: rgba(96, 205, 255, 0.16);
@@ -190,6 +255,8 @@
 .win-pill-adv {
   background: rgba(157, 93, 0, 0.12);
   color: var(--warning);
+  border-radius: 6px;
+  corner-shape: squircle;
 }
 :root.dark .win-pill-adv {
   background: rgba(252, 225, 0, 0.16);
@@ -201,7 +268,8 @@
   color: var(--text-primary);
   border: 1px solid var(--control-border);
   border-bottom-color: var(--control-border-bottom);
-  border-radius: 4px;
+  border-radius: 7px;
+  corner-shape: squircle;
   transition: background-color 100ms ease, opacity 100ms ease;
 }
 .win-btn:hover:not(:disabled) {
@@ -217,7 +285,8 @@
   background: var(--accent);
   color: var(--accent-on);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 4px;
+  border-radius: 7px;
+  corner-shape: squircle;
   font-weight: 500;
   transition: filter 100ms ease, opacity 100ms ease;
 }
@@ -238,7 +307,8 @@
   color: var(--text-primary);
   border: 1px solid var(--control-border);
   border-bottom: 1px solid var(--input-border-bottom);
-  border-radius: 4px;
+  border-radius: 7px;
+  corner-shape: squircle;
   outline: none;
   transition: background-color 100ms ease, border-color 100ms ease;
 }
@@ -253,16 +323,24 @@
   border-bottom: 2px solid var(--accent);
 }
 
-/* WinUI 3 NavigationView Item */
+/* WinUI 3 NavigationView Item with Fluent 2 Hover & Press Micro-Interactions */
 .win-nav-item {
   position: relative;
-  border-radius: 5px;
+  border-radius: 8px;
+  corner-shape: squircle;
   color: var(--text-secondary);
-  transition: background-color 120ms cubic-bezier(0, 0, 0, 1), color 120ms cubic-bezier(0, 0, 0, 1);
+  transition: background-color 140ms cubic-bezier(0, 0, 0, 1),
+    color 140ms cubic-bezier(0, 0, 0, 1),
+    transform 130ms cubic-bezier(0, 0, 0, 1);
+  will-change: transform;
 }
 .win-nav-item:hover {
   background: var(--subtle-hover);
   color: var(--text-primary);
+}
+.win-nav-item:active {
+  background: var(--subtle-active);
+  transform: scale(0.975);
 }
 .win-nav-item[data-active="true"] {
   background: var(--subtle-active);
@@ -278,17 +356,88 @@
   width: 3px;
   height: 16px;
   border-radius: 9999px;
+  corner-shape: round;
   background: var(--accent);
 }
+
+/* Smooth label micro-nudge & directional icon animations on hover/press */
+.win-nav-label {
+  display: inline-block;
+  transition: transform 160ms cubic-bezier(0, 0, 0, 1);
+}
+.win-nav-item:hover .win-nav-label {
+  transform: translateX(2px);
+}
+.win-nav-item:active .win-nav-label {
+  transform: translateX(1px);
+}
+
+.win-nav-icon {
+  transition: transform 160ms cubic-bezier(0, 0, 0, 1), color 140ms ease;
+  transform-origin: center;
+}
+.win-nav-item:active .win-nav-icon {
+  transform: scale(0.88) !important;
+}
+
+@keyframes navIconPop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.16); }
+  100% { transform: scale(1.04); }
+}
+@keyframes navIconSwing {
+  0% { transform: rotate(0deg); }
+  30% { transform: rotate(-13deg) scale(1.08); }
+  65% { transform: rotate(9deg) scale(1.04); }
+  100% { transform: rotate(0deg) scale(1.02); }
+}
+@keyframes navIconLift {
+  0% { transform: translateY(0) scale(1); }
+  45% { transform: translateY(-2px) scale(1.12); }
+  100% { transform: translateY(-0.5px) scale(1.04); }
+}
+@keyframes navIconDown {
+  0% { transform: translateY(0); }
+  45% { transform: translateY(2.5px); }
+  100% { transform: translateY(0); }
+}
+@keyframes navIconTilt {
+  0% { transform: rotate(0deg) scale(1); }
+  45% { transform: rotate(-12deg) scale(1.13); }
+  100% { transform: rotate(0deg) scale(1.04); }
+}
+
+.win-nav-item.nav-mot-pop:hover .win-nav-icon {
+  animation: navIconPop 260ms cubic-bezier(0, 0, 0, 1) forwards;
+}
+.win-nav-item.nav-mot-swing:hover .win-nav-icon {
+  animation: navIconSwing 340ms cubic-bezier(0, 0, 0, 1) forwards;
+}
+.win-nav-item.nav-mot-lift:hover .win-nav-icon {
+  animation: navIconLift 260ms cubic-bezier(0, 0, 0, 1) forwards;
+}
+.win-nav-item.nav-mot-down:hover .win-nav-icon {
+  animation: navIconDown 260ms cubic-bezier(0, 0, 0, 1) forwards;
+}
+.win-nav-item.nav-mot-tilt:hover .win-nav-icon {
+  animation: navIconTilt 300ms cubic-bezier(0, 0, 0, 1) forwards;
+}
+
 .win-nav-pill {
   position: absolute;
   left: 0;
   width: 3px;
   height: 16px;
   border-radius: 9999px;
+  corner-shape: round;
   background: var(--accent);
   pointer-events: none;
-  transition: transform 200ms cubic-bezier(0, 0, 0, 1);
+  transition: transform 220ms cubic-bezier(0.2, 0.9, 0.2, 1.06);
+}
+nav:has(.win-nav-item:active) .win-nav-pill {
+  height: 12px;
+  margin-top: 2px;
+  transition: transform 220ms cubic-bezier(0.2, 0.9, 0.2, 1.06), height 90ms ease, margin-top 90ms ease;
 }
 
 /* Windows 11 Native Caption Buttons (46x40 flush) */

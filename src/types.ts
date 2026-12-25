@@ -35,6 +35,7 @@ export interface WindowsThemeInfo {
   is_dark: boolean;
   accent_hex: string;
   accent_light_hex: string;
+  supports_mica: boolean;
 }
 
 export interface CleanupRule {

@@ -251,6 +251,8 @@ fn enable_privilege(priv_name: &str) -> bool {
 
 #[cfg(windows)]
 fn trim_accessible_process_working_sets() -> u32 {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -261,7 +263,9 @@ fn trim_accessible_process_working_sets() -> u32 {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
     };
 
-    let mut count = 0u32;
+    let self_pid = std::process::id();
+    let mut pids: Vec<u32> = Vec::with_capacity(256);
+
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return 0;
@@ -273,16 +277,25 @@ fn trim_accessible_process_working_sets() -> u32 {
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
                 let pid = entry.th32ProcessID;
-                if pid > 4 {
-                    if let Ok(h) = OpenProcess(
-                        PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
-                        false,
-                        pid,
-                    ) {
-                        if EmptyWorkingSet(h).is_ok() {
-                            count += 1;
-                        }
-                        let _ = CloseHandle(h);
+                let parent_pid = entry.th32ParentProcessID;
+                if pid > 4 && pid != self_pid && parent_pid != self_pid {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                    // Skip desktop compositor, audio engine, and critical UI hosts to prevent page-fault stutter
+                    let is_protected_ui = matches!(
+                        name.as_str(),
+                        "dwm.exe"
+                            | "csrss.exe"
+                            | "audiodg.exe"
+                            | "omniforge.exe"
+                            | "textinputhost.exe"
+                    );
+                    if !is_protected_ui {
+                        pids.push(pid);
                     }
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
@@ -292,7 +305,21 @@ fn trim_accessible_process_working_sets() -> u32 {
         }
         let _ = CloseHandle(snap);
     }
-    count
+
+    let trimmed = AtomicU32::new(0);
+    pids.into_par_iter().for_each(|pid| unsafe {
+        if let Ok(h) = OpenProcess(
+            PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) {
+            if EmptyWorkingSet(h).is_ok() {
+                trimmed.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = CloseHandle(h);
+        }
+    });
+    trimmed.load(Ordering::Relaxed)
 }
 
 #[cfg(windows)]
@@ -343,27 +370,40 @@ pub fn clean_memory(opts: &MemoryCleanOptions) -> MemoryCleanResult {
     let mut executed = Vec::new();
     let mut used_kernel_api = false;
 
+    // Run memory clean at BELOW_NORMAL thread priority so foreground UI & DWM never hitch
+    let prev_prio = unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let cur = GetCurrentThread();
+        let prev = GetThreadPriority(cur);
+        let _ = SetThreadPriority(cur, THREAD_PRIORITY_BELOW_NORMAL);
+        prev
+    };
+
     let _ = enable_privilege("SeProfileSingleProcessPrivilege");
     let _ = enable_privilege("SeIncreaseQuotaPrivilege");
     let _ = enable_privilege("SeDebugPrivilege");
 
-    // 1. Working Sets (NT global empty + fallback per-process trim)
+    // 1. Working Sets: parallel per-process trim excluding dwm/audio/OmniForge UI (zero foreground page-fault storm)
+    //    Falls back to NT global empty only if per-process trim touched 0 processes.
     if opts.working_sets {
-        let mut cmd = MEMORY_EMPTY_WORKING_SETS;
-        let status = unsafe {
-            NtSetSystemInformation(
-                SYSTEM_MEMORY_LIST_INFORMATION,
-                (&mut cmd as *mut i32).cast(),
-                std::mem::size_of::<i32>() as u32,
-            )
-        };
-        if status == 0 {
+        let trimmed = trim_accessible_process_working_sets();
+        if trimmed > 0 {
             used_kernel_api = true;
-            executed.push("工作集".into());
+            executed.push(format!("工作集 ({} 进程)", trimmed));
         } else {
-            let trimmed = trim_accessible_process_working_sets();
-            if trimmed > 0 {
-                executed.push(format!("进程工作集 ({} 个)", trimmed));
+            let mut cmd = MEMORY_EMPTY_WORKING_SETS;
+            let status = unsafe {
+                NtSetSystemInformation(
+                    SYSTEM_MEMORY_LIST_INFORMATION,
+                    (&mut cmd as *mut i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                )
+            };
+            if status == 0 {
+                used_kernel_api = true;
+                executed.push("工作集".into());
             }
         }
     }
@@ -459,8 +499,16 @@ pub fn clean_memory(opts: &MemoryCleanOptions) -> MemoryCleanResult {
         }
     }
 
-    // Small settle delay for Windows MM to update counters
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    // Restore thread priority immediately
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prev_prio));
+    }
+
+    // Minimal settle delay for Windows MM counters
+    std::thread::sleep(std::time::Duration::from_millis(35));
     let after = get_memory_snapshot();
     let freed = (before.phys_used_bytes as i64) - (after.phys_used_bytes as i64);
 

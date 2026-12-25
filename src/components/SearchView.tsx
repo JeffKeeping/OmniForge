@@ -100,6 +100,13 @@ export function SearchView({ indexStatus, drives, onNotify }: SearchViewProps) {
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(600);
+  const firstRunRef = useRef(true);
+
+  const ROW_HEIGHT = 34;
+  const OVERSCAN = 10;
 
   const highlightTerms = useMemo(
     () => (useRegex ? [] : extractHighlightTerms(query)),
@@ -108,8 +115,20 @@ export function SearchView({ indexStatus, drives, onNotify }: SearchViewProps) {
 
   useEffect(() => {
     inputRef.current?.focus();
+    const el = scrollRef.current;
+    if (el) {
+      setViewportHeight(el.clientHeight || 600);
+      const ro = new ResizeObserver(() => {
+        if (scrollRef.current) setViewportHeight(scrollRef.current.clientHeight || 600);
+      });
+      ro.observe(el);
+      return () => {
+        ro.disconnect();
+        // Schedule delayed idle unload (90s) so quick tab switches stay instant while idle RAM stays minimal
+        invoke("unload_file_index").catch(() => {});
+      };
+    }
     return () => {
-      // Unload in-memory index when leaving File Search to keep RAM footprint minimal
       invoke("unload_file_index").catch(() => {});
     };
   }, []);
@@ -132,6 +151,8 @@ export function SearchView({ indexStatus, drives, onNotify }: SearchViewProps) {
 
   useEffect(() => {
     setLimit(250);
+    setScrollTop(0);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [query, sortBy, sortDesc, caseSensitive, useRegex]);
 
   const runSearch = useCallback(async () => {
@@ -154,9 +175,14 @@ export function SearchView({ indexStatus, drives, onNotify }: SearchViewProps) {
   }, [query, sortBy, sortDesc, caseSensitive, useRegex, limit]);
 
   useEffect(() => {
+    if (firstRunRef.current) {
+      firstRunRef.current = false;
+      runSearch();
+      return;
+    }
     const timer = setTimeout(() => {
       runSearch();
-    }, 35);
+    }, 30);
     return () => clearTimeout(timer);
   }, [runSearch, indexStatus?.indexed_files, indexStatus?.indexed_dirs]);
 
@@ -438,8 +464,12 @@ export function SearchView({ indexStatus, drives, onNotify }: SearchViewProps) {
         </div>
       </div>
 
-      {/* Results DataGrid */}
-      <div className="flex-1 overflow-auto">
+      {/* Virtualized Results DataGrid */}
+      <div
+        ref={scrollRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        className="flex-1 overflow-auto"
+      >
         {indexStatus?.indexing && (!result || result.indexed_total === 0) ? (
           <div
             className="h-full flex flex-col items-center justify-center gap-3"
@@ -450,125 +480,148 @@ export function SearchView({ indexStatus, drives, onNotify }: SearchViewProps) {
           </div>
         ) : (
           <>
-            <table className="w-full text-left border-collapse text-xs">
-              <thead
-                className="sticky top-0 z-10 border-b select-none backdrop-blur-md"
-                style={{
-                  background: "var(--table-head-bg)",
-                  borderColor: "var(--divider)",
-                  color: "var(--text-secondary)",
-                }}
-              >
-                <tr>
-                  <th
-                    onClick={() => handleSort("name")}
-                    className="py-2 px-5 font-medium cursor-pointer w-[32%]"
+            {(() => {
+              const allItems = result?.items ?? [];
+              const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+              const visibleCount = Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2;
+              const endIdx = Math.min(allItems.length, startIdx + visibleCount);
+              const topPad = startIdx * ROW_HEIGHT;
+              const bottomPad = Math.max(0, (allItems.length - endIdx) * ROW_HEIGHT);
+              const visibleItems = allItems.slice(startIdx, endIdx);
+
+              return (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead
+                    className="sticky top-0 z-10 border-b select-none backdrop-blur-md"
+                    style={{
+                      background: "var(--table-head-bg)",
+                      borderColor: "var(--divider)",
+                      color: "var(--text-secondary)",
+                    }}
                   >
-                    <span className="inline-flex items-center gap-1">
-                      名称
-                      {sortBy === "name" &&
-                        (sortDesc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
-                    </span>
-                  </th>
-                  <th
-                    onClick={() => handleSort("path")}
-                    className="py-2 px-3 font-medium cursor-pointer w-[40%]"
-                  >
-                    <span className="inline-flex items-center gap-1">
-                      路径
-                      {sortBy === "path" &&
-                        (sortDesc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
-                    </span>
-                  </th>
-                  <th
-                    onClick={() => handleSort("size")}
-                    className="py-2 px-3 font-medium cursor-pointer text-right w-[10%]"
-                  >
-                    <span className="inline-flex items-center gap-1 justify-end">
-                      大小
-                      {sortBy === "size" &&
-                        (sortDesc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
-                    </span>
-                  </th>
-                  <th
-                    onClick={() => handleSort("modified")}
-                    className="py-2 px-3 font-medium cursor-pointer text-right w-[12%]"
-                  >
-                    <span className="inline-flex items-center gap-1 justify-end">
-                      修改日期
-                      {sortBy === "modified" &&
-                        (sortDesc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
-                    </span>
-                  </th>
-                  <th className="py-2 px-4 w-[6%]" />
-                </tr>
-              </thead>
-              <tbody>
-                {result?.items.map((item) => {
-                  const isSelected = selectedPath === item.full_path;
-                  return (
-                    <tr
-                      key={item.full_path}
-                      onClick={() => setSelectedPath(item.full_path)}
-                      onDoubleClick={() => handleOpenFile(item.full_path)}
-                      onContextMenu={(e) => handleRowContextMenu(e, item)}
-                      className="border-b group transition select-none"
-                      style={{
-                        borderColor: "var(--divider)",
-                        background: isSelected ? "var(--subtle-active)" : undefined,
-                      }}
-                    >
-                      <td className="py-2 px-5">
-                        <div className="flex items-center gap-2 min-w-0">
-                          {item.is_dir ? (
-                            <Folder
-                              className="w-3.5 h-3.5 shrink-0"
-                              style={{ color: "var(--accent-text)" }}
-                            />
-                          ) : (
-                            <File
-                              className="w-3.5 h-3.5 shrink-0"
-                              style={{ color: "var(--text-tertiary)" }}
-                            />
-                          )}
-                          <HighlightedName name={item.name} terms={highlightTerms} />
-                        </div>
-                      </td>
-                      <td
-                        className="py-2 px-3 font-mono text-[11px] truncate max-w-0"
-                        style={{ color: "var(--text-tertiary)" }}
+                    <tr>
+                      <th
+                        onClick={() => handleSort("name")}
+                        className="py-2 px-5 font-medium cursor-pointer w-[32%]"
                       >
-                        {item.parent}
-                      </td>
-                      <td
-                        className="py-2 px-3 text-right tabular-nums"
-                        style={{ color: "var(--text-secondary)" }}
+                        <span className="inline-flex items-center gap-1">
+                          名称
+                          {sortBy === "name" &&
+                            (sortDesc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
+                        </span>
+                      </th>
+                      <th
+                        onClick={() => handleSort("path")}
+                        className="py-2 px-3 font-medium cursor-pointer w-[40%]"
                       >
-                        {item.is_dir ? "—" : formatBytes(item.size)}
-                      </td>
-                      <td
-                        className="py-2 px-3 text-right tabular-nums text-[11px]"
-                        style={{ color: "var(--text-tertiary)" }}
+                        <span className="inline-flex items-center gap-1">
+                          路径
+                          {sortBy === "path" &&
+                            (sortDesc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
+                        </span>
+                      </th>
+                      <th
+                        onClick={() => handleSort("size")}
+                        className="py-2 px-3 font-medium cursor-pointer text-right w-[10%]"
                       >
-                        {formatTimestamp(item.modified_ts)}
-                      </td>
-                      <td className="py-2 px-4 text-right">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            invoke("open_in_explorer", { path: item.full_path });
-                          }}
-                          className="p-1 rounded opacity-0 group-hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
-                          title="打开所在文件夹"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                        </button>
-                      </td>
+                        <span className="inline-flex items-center gap-1 justify-end">
+                          大小
+                          {sortBy === "size" &&
+                            (sortDesc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
+                        </span>
+                      </th>
+                      <th
+                        onClick={() => handleSort("modified")}
+                        className="py-2 px-3 font-medium cursor-pointer text-right w-[12%]"
+                      >
+                        <span className="inline-flex items-center gap-1 justify-end">
+                          修改日期
+                          {sortBy === "modified" &&
+                            (sortDesc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
+                        </span>
+                      </th>
+                      <th className="py-2 px-4 w-[6%]" />
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  </thead>
+                  <tbody>
+                    {topPad > 0 && (
+                      <tr style={{ height: topPad }}>
+                        <td colSpan={5} />
+                      </tr>
+                    )}
+                    {visibleItems.map((item) => {
+                      const isSelected = selectedPath === item.full_path;
+                      return (
+                        <tr
+                          key={item.full_path}
+                          onClick={() => setSelectedPath(item.full_path)}
+                          onDoubleClick={() => handleOpenFile(item.full_path)}
+                          onContextMenu={(e) => handleRowContextMenu(e, item)}
+                          className="border-b group transition select-none"
+                          style={{
+                            height: ROW_HEIGHT,
+                            borderColor: "var(--divider)",
+                            background: isSelected ? "var(--subtle-active)" : undefined,
+                          }}
+                        >
+                          <td className="py-1.5 px-5">
+                            <div className="flex items-center gap-2 min-w-0">
+                              {item.is_dir ? (
+                                <Folder
+                                  className="w-3.5 h-3.5 shrink-0"
+                                  style={{ color: "var(--accent-text)" }}
+                                />
+                              ) : (
+                                <File
+                                  className="w-3.5 h-3.5 shrink-0"
+                                  style={{ color: "var(--text-tertiary)" }}
+                                />
+                              )}
+                              <HighlightedName name={item.name} terms={highlightTerms} />
+                            </div>
+                          </td>
+                          <td
+                            className="py-1.5 px-3 font-mono text-[11px] truncate max-w-0"
+                            style={{ color: "var(--text-tertiary)" }}
+                          >
+                            {item.parent}
+                          </td>
+                          <td
+                            className="py-1.5 px-3 text-right tabular-nums"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {item.is_dir ? "—" : formatBytes(item.size)}
+                          </td>
+                          <td
+                            className="py-1.5 px-3 text-right tabular-nums text-[11px]"
+                            style={{ color: "var(--text-tertiary)" }}
+                          >
+                            {formatTimestamp(item.modified_ts)}
+                          </td>
+                          <td className="py-1.5 px-4 text-right">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                invoke("open_in_explorer", { path: item.full_path });
+                              }}
+                              className="p-1 rounded opacity-0 group-hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                              title="打开所在文件夹"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {bottomPad > 0 && (
+                      <tr style={{ height: bottomPad }}>
+                        <td colSpan={5} />
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              );
+            })()}
 
             {result && result.items.length < result.total_matches && (
               <div className="py-3 flex justify-center">

@@ -22,8 +22,8 @@ const DEFAULT_OPTS: MemoryCleanOptions = {
   system_file_cache: true,
   standby_list: true,
   standby_list_low: false,
-  modified_page_list: true,
-  combine_memory_lists: true,
+  modified_page_list: false,
+  combine_memory_lists: false,
 };
 
 export function MemoryView({
@@ -78,10 +78,23 @@ export function MemoryView({
         const res = await invoke<MemoryCleanResult>("clean_system_memory", {
           options: opts,
         });
+        setSnap((prev) =>
+          prev
+            ? {
+                ...prev,
+                phys_used_bytes: res.after_used_bytes,
+                phys_free_bytes: Math.max(0, prev.phys_total_bytes - res.after_used_bytes),
+                phys_percent: res.after_percent,
+              }
+            : prev
+        );
         if (!silent) {
           onNotify(`已释放 ${formatBytes(Math.max(0, res.freed_bytes))}`, "success");
         }
-        await loadSnapshotAndProcs();
+        setCleaning(false);
+        // Refresh full snapshot & top processes in background without holding button disabled
+        loadSnapshotAndProcs();
+        return;
       } catch (e) {
         if (!silent) onNotify(String(e), "error");
       } finally {
@@ -148,13 +161,28 @@ export function MemoryView({
     setOpts((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const areaItems: { key: keyof MemoryCleanOptions; label: string; admin: boolean }[] = [
+  const areaItems: {
+    key: keyof MemoryCleanOptions;
+    label: string;
+    admin: boolean;
+    heavy?: string;
+  }[] = [
     { key: "working_sets", label: "工作集", admin: false },
     { key: "system_file_cache", label: "系统文件缓存", admin: true },
     { key: "standby_list", label: "备用内存列表", admin: true },
     { key: "standby_list_low", label: "低优先级备用列表", admin: true },
-    { key: "modified_page_list", label: "已修改页列表", admin: true },
-    { key: "combine_memory_lists", label: "内存页合并", admin: true },
+    {
+      key: "modified_page_list",
+      label: "已修改页列表",
+      admin: true,
+      heavy: "同步刷盘·较慢",
+    },
+    {
+      key: "combine_memory_lists",
+      label: "内存页合并",
+      admin: true,
+      heavy: "全内存扫描·较慢",
+    },
   ];
 
   return (
@@ -307,7 +335,7 @@ export function MemoryView({
                   >
                     <div className="flex items-center gap-2.5">
                       <span
-                        className="w-[18px] h-[18px] rounded-[4px] flex items-center justify-center shrink-0 transition"
+                        className="w-[18px] h-[18px] rounded-[6px] flex items-center justify-center shrink-0 transition"
                         style={{
                           background: checked ? "var(--accent)" : "transparent",
                           border: checked
@@ -319,6 +347,14 @@ export function MemoryView({
                         {checked && <Check className="w-3 h-3 stroke-[3]" />}
                       </span>
                       <span className="text-[13px]">{it.label}</span>
+                      {it.heavy && (
+                        <span
+                          className="win-pill-adv px-1.5 py-[1px] text-[10.5px] leading-4"
+                          title={it.heavy}
+                        >
+                          深度
+                        </span>
+                      )}
                     </div>
                     {it.admin && (
                       <Shield className="w-3.5 h-3.5" style={{ color: "var(--warning)" }} />

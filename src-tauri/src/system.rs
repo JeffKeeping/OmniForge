@@ -452,8 +452,16 @@ where
 /// Attempts to acquire the single-instance mutex.
 /// Returns `Some(guard)` if this process is the primary instance, or `None` if an existing
 /// instance is already running (after signalling it to show its main window).
-#[cfg(windows)]
 pub fn acquire_single_instance(wait_for_handoff: bool) -> Option<SingleInstanceGuard> {
+    acquire_named_mutex("Local\\OmniForge_SingleInstance_Mutex_v1", wait_for_handoff, true)
+}
+
+#[cfg(windows)]
+pub fn acquire_named_mutex(
+    mutex_name: &str,
+    wait_for_handoff: bool,
+    notify_on_busy: bool,
+) -> Option<SingleInstanceGuard> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -462,7 +470,7 @@ pub fn acquire_single_instance(wait_for_handoff: bool) -> Option<SingleInstanceG
     };
     use windows::Win32::System::Threading::CreateMutexW;
 
-    let name: Vec<u16> = OsStr::new("Local\\OmniForge_SingleInstance_Mutex_v1")
+    let name: Vec<u16> = OsStr::new(mutex_name)
         .encode_wide()
         .chain(Some(0))
         .collect();
@@ -496,12 +504,18 @@ pub fn acquire_single_instance(wait_for_handoff: bool) -> Option<SingleInstanceG
         }
     }
 
-    let _ = notify_existing_instance_to_show();
+    if notify_on_busy {
+        let _ = notify_existing_instance_to_show();
+    }
     None
 }
 
 #[cfg(not(windows))]
-pub fn acquire_single_instance(_wait_for_handoff: bool) -> Option<SingleInstanceGuard> {
+pub fn acquire_named_mutex(
+    _mutex_name: &str,
+    _wait_for_handoff: bool,
+    _notify_on_busy: bool,
+) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard {})
 }
 
@@ -999,6 +1013,45 @@ pub struct WindowsThemeInfo {
     pub is_dark: bool,
     pub accent_hex: String,
     pub accent_light_hex: String,
+    pub supports_mica: bool,
+}
+
+pub fn windows_build_number() -> u32 {
+    #[cfg(windows)]
+    {
+        read_registry_sz(
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "CurrentBuildNumber",
+        )
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+pub fn is_transparency_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        read_registry_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "EnableTransparency",
+        )
+        .unwrap_or(1)
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// True only on Windows 11 (Build >= 22000) with OS Transparency Effects enabled.
+/// Windows 10 (Build < 22000) does not support DWM Mica and must render an opaque Fluent surface.
+pub fn supports_win11_mica() -> bool {
+    windows_build_number() >= 22000 && is_transparency_enabled()
 }
 
 #[cfg(windows)]
@@ -1084,6 +1137,7 @@ pub fn get_windows_theme() -> WindowsThemeInfo {
         is_dark,
         accent_hex: format!("#{:02x}{:02x}{:02x}", r, g, b),
         accent_light_hex: format!("#{:02x}{:02x}{:02x}", lr, lg, lb),
+        supports_mica: supports_win11_mica(),
     }
 }
 
@@ -1239,6 +1293,7 @@ pub fn apply_win11_mica(hwnd_raw: isize, is_dark: bool) {
 pub fn apply_win11_mica(_hwnd_raw: isize, _is_dark: bool) {}
 
 /// Apply Windows 11 Acrylic flyout backdrop + rounded corners to the system tray popup window.
+/// On Windows 10 (Build < 22000), skips unsupported DWM backdrop attributes so opaque CSS renders cleanly.
 #[cfg(windows)]
 pub fn apply_win11_flyout_backdrop(hwnd_raw: isize, is_dark: bool) {
     use windows::Win32::Foundation::HWND;
@@ -1251,6 +1306,7 @@ pub fn apply_win11_flyout_backdrop(hwnd_raw: isize, is_dark: bool) {
     if hwnd.0.is_null() {
         return;
     }
+    let build = windows_build_number();
     unsafe {
         let dark_val: i32 = if is_dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
@@ -1259,37 +1315,45 @@ pub fn apply_win11_flyout_backdrop(hwnd_raw: isize, is_dark: bool) {
             (&dark_val as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
         );
-        let corner: i32 = 2; // DWMWCP_ROUND
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(33),
-            (&corner as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let backdrop: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic flyout)
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(38),
-            (&backdrop as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
+        if build >= 22000 {
+            let corner: i32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(33),
+                (&corner as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            if build >= 22621 && is_transparency_enabled() {
+                let margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                let backdrop: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic flyout)
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(38),
+                    (&backdrop as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
     }
 }
 
 #[cfg(not(windows))]
 pub fn apply_win11_flyout_backdrop(_hwnd_raw: isize, _is_dark: bool) {}
 
-/// Returns ((cursor_x, cursor_y), (work_left, work_top, work_right, work_bottom)) in physical pixels.
+/// Returns ((cursor_x, cursor_y), (work_left, work_top, work_right, work_bottom)) in physical pixels,
+/// using the active monitor's work area (excluding taskbar) so tray flyouts anchor reliably on any monitor.
 #[cfg(windows)]
 pub fn get_cursor_and_work_area() -> ((i32, i32), (i32, i32, i32, i32)) {
     use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     };
@@ -1303,12 +1367,21 @@ pub fn get_cursor_and_work_area() -> ((i32, i32), (i32, i32, i32, i32)) {
     };
     unsafe {
         let _ = GetCursorPos(&mut pt);
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut rc as *mut RECT).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            rc = mi.rcWork;
+        } else {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut rc as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
     }
     ((pt.x, pt.y), (rc.left, rc.top, rc.right, rc.bottom))
 }

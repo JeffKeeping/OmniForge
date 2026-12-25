@@ -45,6 +45,7 @@ export function DashboardView({
   const primaryDisk = disks[0] ?? null;
 
   return (
+    <div className="h-full overflow-y-auto">
     <div className="p-6 space-y-5 max-w-5xl mx-auto">
       {/* Clean Header */}
       <div className="flex items-baseline gap-3">
@@ -225,6 +226,7 @@ export function DashboardView({
           </div>
         </button>
       </div>
+    </div>
     </div>
   );
 }

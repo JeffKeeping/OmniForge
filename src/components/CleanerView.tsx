@@ -217,7 +217,7 @@ export function CleanerView({
                   >
                     <button
                       onClick={() => toggleRule(rule.id)}
-                      className="w-[18px] h-[18px] rounded-[4px] flex items-center justify-center shrink-0 transition cursor-pointer"
+                      className="w-[18px] h-[18px] rounded-[6px] flex items-center justify-center shrink-0 transition cursor-pointer"
                       style={{
                         background: checked ? "var(--accent)" : "transparent",
                         border: checked

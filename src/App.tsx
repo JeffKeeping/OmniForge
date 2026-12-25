@@ -62,13 +62,20 @@ export default function App() {
   });
   const [toasts, setToasts] = useState<Toast[]>([]);
 
-  const applyThemeDom = useCallback((dark: boolean, accent?: string, accentLight?: string) => {
-    const root = document.documentElement;
-    if (dark) root.classList.add("dark");
-    else root.classList.remove("dark");
-    if (accent) root.style.setProperty("--win-accent", accent);
-    if (accentLight) root.style.setProperty("--win-accent-light", accentLight);
-  }, []);
+  const applyThemeDom = useCallback(
+    (dark: boolean, accent?: string, accentLight?: string, supportsMica?: boolean) => {
+      const root = document.documentElement;
+      if (dark) root.classList.add("dark");
+      else root.classList.remove("dark");
+      if (supportsMica !== undefined) {
+        if (supportsMica) root.classList.add("mica-active");
+        else root.classList.remove("mica-active");
+      }
+      if (accent) root.style.setProperty("--win-accent", accent);
+      if (accentLight) root.style.setProperty("--win-accent-light", accentLight);
+    },
+    []
+  );
 
   const notify = useCallback((message: string, tone: "info" | "success" | "error" = "info") => {
     const id = Date.now() + Math.random();
@@ -127,7 +134,7 @@ export default function App() {
       setSystem(sys);
       setMetrics(live);
       setIsDark(theme.is_dark);
-      applyThemeDom(theme.is_dark, theme.accent_hex, theme.accent_light_hex);
+      applyThemeDom(theme.is_dark, theme.accent_hex, theme.accent_light_hex, theme.supports_mica);
       setRules(ruleList);
       setDownloads(dlList);
       setIndexStatus(idx);
@@ -212,7 +219,8 @@ export default function App() {
     setIsDark(next);
     applyThemeDom(next);
     try {
-      await invoke("set_window_theme", { dark: next });
+      const micaOk = await invoke<boolean>("set_window_theme", { dark: next });
+      applyThemeDom(next, undefined, undefined, micaOk);
     } catch {
       // ignore
     }
@@ -273,20 +281,22 @@ export default function App() {
     id: ActiveTab;
     label: string;
     icon: typeof LayoutGrid;
+    motion: string;
     badge?: string;
   }[] = [
-    { id: "dashboard", label: "概览", icon: LayoutGrid },
-    { id: "cleaner", label: "空间清理", icon: Trash2 },
-    { id: "uninstaller", label: "应用卸载", icon: PackageMinus },
-    { id: "disk_health", label: "磁盘健康", icon: Activity },
-    { id: "memory", label: "内存优化", icon: MemoryStick },
+    { id: "dashboard", label: "概览", icon: LayoutGrid, motion: "nav-mot-pop" },
+    { id: "cleaner", label: "空间清理", icon: Trash2, motion: "nav-mot-swing" },
+    { id: "uninstaller", label: "应用卸载", icon: PackageMinus, motion: "nav-mot-lift" },
+    { id: "disk_health", label: "磁盘健康", icon: Activity, motion: "nav-mot-pop" },
+    { id: "memory", label: "内存优化", icon: MemoryStick, motion: "nav-mot-pop" },
     {
       id: "downloader",
       label: "下载",
       icon: Download,
+      motion: "nav-mot-down",
       badge: activeDownloadCount > 0 ? String(activeDownloadCount) : undefined,
     },
-    { id: "search", label: "文件搜索", icon: Search },
+    { id: "search", label: "文件搜索", icon: Search, motion: "nav-mot-tilt" },
   ];
 
   return (
@@ -312,14 +322,14 @@ export default function App() {
                   data-active={active}
                   data-pill="external"
                   onClick={() => setTab(item.id)}
-                  className="win-nav-item w-full h-9 px-3 flex items-center justify-between text-[13px] cursor-pointer"
+                  className={`win-nav-item ${item.motion} w-full h-9 px-3 flex items-center justify-between text-[13px] cursor-pointer`}
                 >
                   <span className="flex items-center gap-3">
                     <Icon
-                      className="w-4 h-4 stroke-[1.7]"
+                      className="win-nav-icon w-4 h-4 stroke-[1.7]"
                       style={active ? { color: "var(--accent-text)" } : undefined}
                     />
-                    <span>{item.label}</span>
+                    <span className="win-nav-label">{item.label}</span>
                   </span>
                   {item.badge && (
                     <span
@@ -349,17 +359,17 @@ export default function App() {
             ) : (
               <button
                 onClick={handleRelaunchAdmin}
-                className="win-nav-item w-full h-9 px-3 flex items-center gap-3 text-[13px] cursor-pointer"
+                className="win-nav-item nav-mot-pop w-full h-9 px-3 flex items-center gap-3 text-[13px] cursor-pointer"
               >
-                <Shield className="w-4 h-4 stroke-[1.7]" />
-                <span>开启管理员权限</span>
+                <Shield className="win-nav-icon w-4 h-4 stroke-[1.7]" />
+                <span className="win-nav-label">开启管理员权限</span>
               </button>
             )}
           </div>
         </nav>
 
-        {/* Win11 Nested Rounded Layer Workspace */}
-        <main className="win-layer flex-1 overflow-y-auto">
+        {/* Win11 Nested Rounded Layer Workspace (overflow-hidden prevents temporary scrollbar shift during page enter animation) */}
+        <main className="win-layer flex-1 overflow-hidden">
           <div key={tab} className="h-full w-full win-page-enter">
           {tab === "dashboard" && (
             <DashboardView
@@ -426,12 +436,12 @@ export default function App() {
         </main>
       </div>
 
-      {/* Fluent Toast */}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col items-end gap-1.5 w-[min(380px,calc(100vw-2rem))] pointer-events-none">
+      {/* Fluent Toast (floats clearly above 48px bottom action bars to prevent overlap) */}
+      <div className="fixed bottom-16 right-5 z-50 flex flex-col items-end gap-1.5 w-[min(380px,calc(100vw-2.5rem))] pointer-events-none">
         {toasts.map((t) => (
           <div
             key={t.id}
-            className="max-w-full px-3.5 py-2 rounded-md text-xs leading-relaxed shadow-lg pointer-events-auto border break-all [overflow-wrap:anywhere] whitespace-pre-wrap"
+            className="max-w-full px-3.5 py-2 rounded-[10px] text-xs leading-relaxed shadow-lg pointer-events-auto border break-all [overflow-wrap:anywhere] whitespace-pre-wrap"
             style={{
               background: "var(--modal-bg)",
               borderColor: "var(--card-border)",

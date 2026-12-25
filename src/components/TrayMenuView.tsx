@@ -18,6 +18,7 @@ interface TraySyncPayload {
   active_tab: string;
   is_dark: boolean;
   is_elevated: boolean;
+  supports_mica: boolean;
   accent_hex: string;
   accent_light_hex: string;
 }
@@ -26,15 +27,16 @@ const TRAY_MODULES: {
   id: ActiveTab;
   label: string;
   shortcut: string;
+  motion: string;
   icon: typeof LayoutGrid;
 }[] = [
-  { id: "dashboard", label: "概览", shortcut: "Alt+1", icon: LayoutGrid },
-  { id: "cleaner", label: "空间清理", shortcut: "Alt+2", icon: Trash2 },
-  { id: "uninstaller", label: "应用卸载", shortcut: "Alt+3", icon: PackageMinus },
-  { id: "disk_health", label: "磁盘健康", shortcut: "Alt+4", icon: Activity },
-  { id: "memory", label: "内存优化", shortcut: "Alt+5", icon: MemoryStick },
-  { id: "downloader", label: "下载", shortcut: "Alt+6", icon: Download },
-  { id: "search", label: "文件搜索", shortcut: "Alt+7", icon: Search },
+  { id: "dashboard", label: "概览", shortcut: "Alt+1", motion: "nav-mot-pop", icon: LayoutGrid },
+  { id: "cleaner", label: "空间清理", shortcut: "Alt+2", motion: "nav-mot-swing", icon: Trash2 },
+  { id: "uninstaller", label: "应用卸载", shortcut: "Alt+3", motion: "nav-mot-lift", icon: PackageMinus },
+  { id: "disk_health", label: "磁盘健康", shortcut: "Alt+4", motion: "nav-mot-pop", icon: Activity },
+  { id: "memory", label: "内存优化", shortcut: "Alt+5", motion: "nav-mot-pop", icon: MemoryStick },
+  { id: "downloader", label: "下载", shortcut: "Alt+6", motion: "nav-mot-down", icon: Download },
+  { id: "search", label: "文件搜索", shortcut: "Alt+7", motion: "nav-mot-tilt", icon: Search },
 ];
 
 export function TrayMenuView() {
@@ -45,13 +47,17 @@ export function TrayMenuView() {
     setActiveTab(p.active_tab || "dashboard");
     setIsElevated(!!p.is_elevated);
     const root = document.documentElement;
+    root.classList.add("tray-root");
     if (p.is_dark) root.classList.add("dark");
     else root.classList.remove("dark");
+    if (p.supports_mica) root.classList.add("mica-active");
+    else root.classList.remove("mica-active");
     if (p.accent_hex) root.style.setProperty("--win-accent", p.accent_hex);
     if (p.accent_light_hex) root.style.setProperty("--win-accent-light", p.accent_light_hex);
   }, []);
 
   useEffect(() => {
+    document.documentElement.classList.add("tray-root");
     invoke<TraySyncPayload>("tray_get_state").then(applySync).catch(() => {});
     const unlisten = listen<TraySyncPayload>("tray-sync", (e) => applySync(e.payload));
     const onKey = (e: KeyboardEvent) => {
@@ -82,7 +88,10 @@ export function TrayMenuView() {
                   <stop offset="100%" stopColor="#005A9E" />
                 </linearGradient>
               </defs>
-              <rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="url(#ofTrayGrad)" />
+              <path
+                d="M12 1.5 C19.35 1.5 22.5 4.65 22.5 12 C22.5 19.35 19.35 22.5 12 22.5 C4.65 22.5 1.5 19.35 1.5 12 C1.5 4.65 4.65 1.5 12 1.5 Z"
+                fill="url(#ofTrayGrad)"
+              />
               <path
                 d="M12 5.4L17.6 8.6V15.4L12 18.6L6.4 15.4V8.6L12 5.4Z"
                 fill="none"
@@ -115,14 +124,14 @@ export function TrayMenuView() {
                 key={m.id}
                 data-active={active}
                 onClick={() => invoke("tray_navigate", { tab: m.id })}
-                className="win-nav-item w-full h-[34px] px-3 flex items-center justify-between text-[13px] cursor-pointer"
+                className={`win-nav-item ${m.motion} w-full h-[34px] px-3 flex items-center justify-between text-[13px] cursor-pointer`}
               >
                 <span className="flex items-center gap-2.5">
                   <Icon
-                    className="w-4 h-4 stroke-[1.7]"
+                    className="win-nav-icon w-4 h-4 stroke-[1.7]"
                     style={active ? { color: "var(--accent-text)" } : undefined}
                   />
-                  <span style={active ? { color: "var(--accent-text)" } : undefined}>{m.label}</span>
+                  <span className="win-nav-label" style={active ? { color: "var(--accent-text)" } : undefined}>{m.label}</span>
                 </span>
                 <span
                   className="text-[11px] tabular-nums"
@@ -140,10 +149,10 @@ export function TrayMenuView() {
         {/* Quick Action */}
         <button
           onClick={() => invoke("tray_quick_clean_memory")}
-          className="win-nav-item w-full h-[34px] px-3 flex items-center gap-2.5 text-[13px] cursor-pointer"
+          className="win-nav-item nav-mot-pop w-full h-[34px] px-3 flex items-center gap-2.5 text-[13px] cursor-pointer"
         >
-          <Sparkles className="w-4 h-4 stroke-[1.7]" />
-          <span>快速清理内存</span>
+          <Sparkles className="win-nav-icon w-4 h-4 stroke-[1.7]" />
+          <span className="win-nav-label">快速清理内存</span>
         </button>
 
         <div className="my-1.5 mx-2 h-px shrink-0" style={{ background: "var(--divider)" }} />
@@ -151,7 +160,7 @@ export function TrayMenuView() {
         {/* Quit */}
         <button
           onClick={() => invoke("tray_quit_app")}
-          className="w-full h-[34px] px-3 rounded-[5px] flex items-center gap-2.5 text-[13px] cursor-pointer transition-colors hover:bg-[rgba(196,43,28,0.12)]"
+          className="w-full h-[34px] px-3 rounded-[8px] flex items-center gap-2.5 text-[13px] cursor-pointer transition-colors hover:bg-[rgba(196,43,28,0.12)]"
           style={{ color: "var(--text-primary)" }}
           onMouseEnter={(e) => {
             e.currentTarget.style.color = "var(--danger)";

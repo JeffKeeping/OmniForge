@@ -30,7 +30,10 @@ export function TitleBar({ isDark, onToggleTheme }: TitleBarProps) {
               <stop offset="100%" stopColor="#0447b8" />
             </linearGradient>
           </defs>
-          <rect x="2" y="2" width="28" height="28" rx="8" fill="url(#of-bg)" />
+          <path
+            d="M16 2 C25.8 2 30 6.2 30 16 C30 25.8 25.8 30 16 30 C6.2 30 2 25.8 2 16 C2 6.2 6.2 2 16 2 Z"
+            fill="url(#of-bg)"
+          />
           <polygon
             points="17.5,8.5 24,12.2 24,19.8 17.5,23.5 11,19.8 11,12.2"
             fill="#6edbff"

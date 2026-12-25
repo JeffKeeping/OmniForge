@@ -15,7 +15,7 @@ use mem_reduct::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use system::{LiveMetrics, SingleInstanceGuard, SystemOverview, WindowsThemeInfo};
@@ -35,6 +35,7 @@ pub struct AppState {
     pub indexer: Arc<FileIndexer>,
     pub active_tab: RwLock<String>,
     pub is_dark: RwLock<bool>,
+    pub mica_active: AtomicBool,
     pub last_tray_open_ms: AtomicU64,
     pub instance_guard: Mutex<Option<SingleInstanceGuard>>,
 }
@@ -63,6 +64,7 @@ struct TraySyncPayload {
     active_tab: String,
     is_dark: bool,
     is_elevated: bool,
+    supports_mica: bool,
     accent_hex: String,
     accent_light_hex: String,
 }
@@ -78,18 +80,24 @@ fn get_live_metrics() -> LiveMetrics {
 }
 
 #[tauri::command]
-fn get_windows_theme() -> WindowsThemeInfo {
-    system::get_windows_theme()
+fn get_windows_theme(state: State<'_, AppState>) -> WindowsThemeInfo {
+    let mut info = system::get_windows_theme();
+    info.supports_mica = state.mica_active.load(Ordering::Relaxed);
+    info
 }
 
 #[tauri::command]
-fn set_window_theme(app: AppHandle, state: State<'_, AppState>, dark: bool) -> Result<(), String> {
+fn set_window_theme(app: AppHandle, state: State<'_, AppState>, dark: bool) -> Result<bool, String> {
     *state.is_dark.write() = dark;
     #[cfg(windows)]
     {
+        let mut mica_ok = false;
         if let Some(window) = app.get_webview_window("main") {
-            let _ = window_vibrancy::apply_mica(&window, Some(dark));
+            if system::supports_win11_mica() {
+                mica_ok = window_vibrancy::apply_mica(&window, Some(dark)).is_ok();
+            }
         }
+        state.mica_active.store(mica_ok, Ordering::Relaxed);
         if let Some(tray_win) = app.get_webview_window("tray-menu") {
             if let Ok(hwnd) = tray_win.hwnd() {
                 system::apply_win11_flyout_backdrop(hwnd.0 as isize, dark);
@@ -101,13 +109,16 @@ fn set_window_theme(app: AppHandle, state: State<'_, AppState>, dark: bool) -> R
                     active_tab: state.active_tab.read().clone(),
                     is_dark: dark,
                     is_elevated: system::is_elevated(),
+                    supports_mica: mica_ok,
                     accent_hex: theme.accent_hex,
                     accent_light_hex: theme.accent_light_hex,
                 },
             );
         }
+        return Ok(mica_ok);
     }
-    Ok(())
+    #[cfg(not(windows))]
+    Ok(false)
 }
 
 #[tauri::command]
@@ -174,6 +185,7 @@ fn tray_get_state(state: State<'_, AppState>) -> TraySyncPayload {
         active_tab: state.active_tab.read().clone(),
         is_dark: *state.is_dark.read(),
         is_elevated: system::is_elevated(),
+        supports_mica: state.mica_active.load(Ordering::Relaxed),
         accent_hex: theme.accent_hex,
         accent_light_hex: theme.accent_light_hex,
     }
@@ -206,13 +218,14 @@ fn tray_quick_clean_memory(app: AppHandle) {
         let _ = w.hide();
     }
     std::thread::spawn(move || {
+        // Fast non-blocking memory clean (skips synchronous dirty-page disk flush & full-RAM page scan)
         let opts = MemoryCleanOptions {
             working_sets: true,
             system_file_cache: true,
             standby_list: true,
             standby_list_low: false,
-            modified_page_list: true,
-            combine_memory_lists: true,
+            modified_page_list: false,
+            combine_memory_lists: false,
         };
         let res = mem_reduct::clean_memory(&opts);
         let history = mem_reduct::get_memory_history();
@@ -469,7 +482,8 @@ async fn search_files(
 
 #[tauri::command]
 fn unload_file_index(state: State<'_, AppState>) {
-    state.indexer.unload();
+    // Grace period (90s) avoids re-reading disk on quick tab switches while still reclaiming idle RAM
+    state.indexer.schedule_delayed_unload(90);
 }
 
 // === APP UNINSTALLER ===
@@ -551,17 +565,17 @@ fn open_fluent_tray_menu(app: &AppHandle) {
     };
 
     let scale = tray_win.scale_factor().unwrap_or(1.0);
-    let phys_w = (244.0 * scale).round() as i32;
-    let phys_h = (412.0 * scale).round() as i32;
-    let margin = (10.0 * scale).round() as i32;
+    let (phys_w, phys_h) = tray_win
+        .outer_size()
+        .map(|s| (s.width as i32, s.height as i32))
+        .unwrap_or(((244.0 * scale).round() as i32, (412.0 * scale).round() as i32));
+    let margin = (12.0 * scale).round() as i32;
 
-    let ((cx, cy), (wl, wt, wr, wb)) = system::get_cursor_and_work_area();
-    let x = (cx - phys_w / 2).clamp(wl + margin, (wr - phys_w - margin).max(wl + margin));
-    let y = if cy - phys_h - margin >= wt + margin {
-        cy - phys_h - margin
-    } else {
-        (wb - phys_h - margin).max(wt + margin)
-    };
+    // Fixed Windows 11 system-tray flyout anchor: bottom-right of active monitor's work area
+    // directly above the taskbar (matches Win11 Quick Settings / Notification flyout, never jumps with mouse).
+    let (_, (wl, wt, wr, wb)) = system::get_cursor_and_work_area();
+    let x = (wr - phys_w - margin).max(wl + margin);
+    let y = (wb - phys_h - margin).max(wt + margin);
 
     let _ = tray_win.set_position(PhysicalPosition::new(x, y));
 
@@ -579,6 +593,7 @@ fn open_fluent_tray_menu(app: &AppHandle) {
                 active_tab: state.active_tab.read().clone(),
                 is_dark,
                 is_elevated: system::is_elevated(),
+                supports_mica: state.mica_active.load(Ordering::Relaxed),
                 accent_hex: theme.accent_hex,
                 accent_light_hex: theme.accent_light_hex,
             },
@@ -655,6 +670,7 @@ fn run_with_guard(single_guard: SingleInstanceGuard) {
         indexer,
         active_tab: RwLock::new("dashboard".to_string()),
         is_dark: RwLock::new(init_theme.is_dark),
+        mica_active: AtomicBool::new(false),
         last_tray_open_ms: AtomicU64::new(0),
         instance_guard: Mutex::new(Some(single_guard)),
     };
@@ -668,7 +684,14 @@ fn run_with_guard(single_guard: SingleInstanceGuard) {
 
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window_vibrancy::apply_mica(&window, Some(theme.is_dark));
+                let mica_ok = if theme.supports_mica {
+                    window_vibrancy::apply_mica(&window, Some(theme.is_dark)).is_ok()
+                } else {
+                    false
+                };
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.mica_active.store(mica_ok, Ordering::Relaxed);
+                }
                 if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")) {
                     let _ = window.set_icon(icon);
                 }
@@ -873,13 +896,93 @@ mod tests {
 
     #[test]
     fn test_single_instance_mutex_blocks_duplicate_and_releases() {
-        let g1 = system::acquire_single_instance(false);
+        let name = format!("Local\\OmniForge_UnitTest_Mutex_{}", std::process::id());
+        let g1 = system::acquire_named_mutex(&name, false, false);
         assert!(g1.is_some(), "first mutex acquisition should succeed");
-        let g2 = system::acquire_single_instance(false);
+        let g2 = system::acquire_named_mutex(&name, false, false);
         assert!(g2.is_none(), "second mutex acquisition while first is held must be blocked");
         drop(g1);
-        let g3 = system::acquire_single_instance(false);
+        let g3 = system::acquire_named_mutex(&name, false, false);
         assert!(g3.is_some(), "mutex acquisition after drop must succeed");
+    }
+
+    #[test]
+    fn test_fast_search_and_memory_clean_latency() {
+        let idx = FileIndexer::new();
+        // First search triggers one-time v3->v4 migration if needed; second measures hot/warm search
+        let empty_req = SearchRequest {
+            query: String::new(),
+            sort_by: "name".into(),
+            sort_desc: false,
+            case_sensitive: false,
+            use_regex: false,
+            limit: 250,
+            offset: 0,
+        };
+        let r0 = idx.search(None, &empty_req);
+        // Unload and measure real cold load of raw binary v4 + O(1) empty query
+        idx.unload();
+        let t_cold = std::time::Instant::now();
+        let r_cold = idx.search(None, &empty_req);
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+        let t_hot = std::time::Instant::now();
+        let r_hot = idx.search(None, &empty_req);
+        let hot_ms = t_hot.elapsed().as_secs_f64() * 1000.0;
+
+        let t_kw = std::time::Instant::now();
+        let r_kw = idx.search(
+            None,
+            &SearchRequest {
+                query: "omniforge".into(),
+                sort_by: "name".into(),
+                sort_desc: false,
+                case_sensitive: false,
+                use_regex: false,
+                limit: 250,
+                offset: 0,
+            },
+        );
+        let kw_ms = t_kw.elapsed().as_secs_f64() * 1000.0;
+
+        let t_sz = std::time::Instant::now();
+        let _r_sz = idx.search(
+            None,
+            &SearchRequest {
+                query: String::new(),
+                sort_by: "size".into(),
+                sort_desc: true,
+                case_sensitive: false,
+                use_regex: false,
+                limit: 250,
+                offset: 0,
+            },
+        );
+        let sz_ms = t_sz.elapsed().as_secs_f64() * 1000.0;
+
+        let t_mem = std::time::Instant::now();
+        let mem_res = mem_reduct::clean_memory(&MemoryCleanOptions {
+            working_sets: true,
+            system_file_cache: true,
+            standby_list: true,
+            standby_list_low: false,
+            modified_page_list: false,
+            combine_memory_lists: false,
+        });
+        let mem_ms = t_mem.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH ({} entries) -> v4_cold_load+search={:.1}ms | hot_empty={:.2}ms | kw_search={:.1}ms ({} hits) | size_topK={:.1}ms | fast_mem_clean={:.1}ms (steps={:?})",
+            r0.indexed_total,
+            cold_ms,
+            hot_ms,
+            kw_ms,
+            r_kw.total_matches,
+            sz_ms,
+            mem_ms,
+            mem_res.executed_steps
+        );
+        assert_eq!(r_cold.indexed_total, r_hot.indexed_total);
     }
 
     #[test]
